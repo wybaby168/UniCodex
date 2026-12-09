@@ -1,22 +1,6 @@
 import CryptoKit
 import Foundation
 
-struct GeminiFunction {
-    let name: String
-    let namespace: String?
-    let custom: Bool
-
-    var wireName: String {
-        if namespace == nil, name.range(of: #"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"#, options: .regularExpression) != nil {
-            return name
-        }
-        let digest = SHA256.hash(data: Data(((namespace ?? "") + "/" + name).utf8))
-        let hash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        let label = name.replacingOccurrences(of: #"[^A-Za-z0-9_]"#, with: "_", options: .regularExpression)
-        return "fn_" + hash + "_" + label.prefix(40)
-    }
-}
-
 /// Codex persists call IDs in its transcript, including across engine restarts.
 /// Keep Google's opaque call metadata with the ID so continuation can replay it.
 struct GeminiCall: Codable {
@@ -40,7 +24,7 @@ struct GeminiCall: Codable {
 struct GeminiRequest {
     let model: ProviderModel
     let payload: RPCObject
-    let functions: [String: GeminiFunction]
+    let functions: [String: ProviderFunction]
 
     init(_ request: RPCObject, model: ProviderModel) throws {
         self.model = model
@@ -54,38 +38,14 @@ struct GeminiRequest {
         conversation.flushResults()
         guard !conversation.contents.isEmpty else { throw WorkbenchError("Gemini 需要至少一条会话消息。") }
 
-        let additional = input.filter { $0["type"] as? String == "additional_tools" }
-            .flatMap { $0["tools"] as? [RPCObject] ?? [] }
-        let definitions = (request["tools"] as? [RPCObject] ?? []) + additional
-        var functions: [String: GeminiFunction] = [:]
-        var declarations: [RPCObject] = []
-        for tool in definitions {
-            let namespace = tool["type"] as? String == "namespace" ? tool["name"] as? String : nil
-            for entry in (namespace == nil ? [tool] : (tool["tools"] as? [RPCObject] ?? [])) {
-                let type = entry["type"] as? String ?? "function"
-                guard type == "function" || type == "custom", let name = entry["name"] as? String else { continue }
-                let function = GeminiFunction(name: name, namespace: namespace, custom: type == "custom")
-                let wireName = function.wireName
-                guard functions[wireName] == nil else { continue }
-                functions[wireName] = function
-                let description = entry["description"] as? String ?? name
-                var declaration: RPCObject = ["name": wireName, "description": description]
-                if function.custom {
-                    let grammar = (entry["format"] as? RPCObject)?["definition"] as? String
-                    declaration["parametersJsonSchema"] =
-                        [
-                            "type": "object",
-                            "properties": ["input": ["type": "string", "description": grammar ?? description]],
-                            "required": ["input"],
-                        ] as RPCObject
-                } else if var schema = entry["parameters"] as? RPCObject {
-                    schema.removeValue(forKey: "$schema")
-                    declaration["parametersJsonSchema"] = schema
-                }
-                declarations.append(declaration)
-            }
-        }
+        let tools = ProviderTools(request)
+        let functions = tools.functions
         self.functions = functions
+        let declarations = tools.declarations.map { source in
+            var entry = source
+            entry["parametersJsonSchema"] = entry.removeValue(forKey: "parameters")
+            return entry
+        }
 
         let reasoning = request["reasoning"] as? RPCObject
         let effort = reasoning?["effort"] as? String ?? model.defaultEffort
@@ -159,7 +119,7 @@ struct GeminiRequest {
                 flushResults()
                 guard let id = item["call_id"] as? String, let name = item["name"] as? String else { return }
                 let custom = item["type"] as? String == "custom_tool_call"
-                let function = GeminiFunction(name: name, namespace: item["namespace"] as? String, custom: custom)
+                let function = ProviderFunction(name: name, namespace: item["namespace"] as? String, custom: custom)
                 let meta = GeminiCall.decode(id)
                 let args: RPCObject
                 if custom {
@@ -181,7 +141,7 @@ struct GeminiRequest {
             case "message":
                 flushResults()
                 let role = item["role"] as? String ?? "user"
-                let parts = (item["content"] as? [RPCObject] ?? []).compactMap(Self.part)
+                let parts = try (item["content"] as? [RPCObject] ?? []).compactMap(Self.part)
                 if role == "system" || role == "developer" {
                     instructions.append(contentsOf: parts.compactMap { $0["text"] as? String })
                 } else {
@@ -201,11 +161,16 @@ struct GeminiRequest {
             }
         }
 
-        private static func part(_ item: RPCObject) -> RPCObject? {
+        private static func part(_ item: RPCObject) throws -> RPCObject? {
             if let text = item["text"] as? String, !text.isEmpty { return ["text": text] }
             guard let image = item["image_url"] as? String, image.hasPrefix("data:image/"),
-                let separator = image.range(of: ";base64,")
-            else { return nil }
+                let separator = image.range(of: ";base64,"), separator.upperBound < image.endIndex
+            else {
+                if item["type"] as? String == "input_image" {
+                    throw WorkbenchError(UIStrings.current.text("context.unsupported_image_source"))
+                }
+                return nil
+            }
             return [
                 "inlineData": [
                     "mimeType": String(image[image.index(image.startIndex, offsetBy: 5)..<separator.lowerBound]),

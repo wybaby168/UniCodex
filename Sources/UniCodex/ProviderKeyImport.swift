@@ -11,7 +11,7 @@ enum ProviderKeyImport {
         let models: [String]
     }
 
-    static func run() -> Int32 {
+    static func run() async -> Int32 {
         guard let data = try? readInput(), data.count <= 32_768,
             let entries = try? JSONDecoder().decode([Entry].self, from: data),
             !entries.isEmpty,
@@ -32,7 +32,18 @@ enum ProviderKeyImport {
                 failed = true
                 continue
             }
-            let available = profile.kind.builtInModels.filter { item.models.contains($0.id) }
+            if item.provider == .openRouter {
+                do {
+                    profile.discoveredModels = try await ProviderCatalog.models(for: profile, key: item.key)
+                } catch {
+                    diagnose("OpenRouter 的免费模型目录暂时无法读取。")
+                    failed = true
+                    continue
+                }
+            }
+            let available = (profile.discoveredModels ?? profile.kind.builtInModels).filter {
+                item.models.contains($0.id)
+            }
             guard let fallback = available.first else {
                 diagnose("\(item.provider.title) 没有通过验证的受支持模型。")
                 failed = true

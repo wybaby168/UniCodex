@@ -8,4 +8,4 @@ UniCodex starts a separately installed Codex executable or obtains a verified en
 
 ## Platform and provider names
 
-The application uses Apple platform frameworks and SF Symbols. The UniCodex logo is project artwork. The OpenAI, DeepSeek, Kimi Code, and Google Gemini marks identify the providers in model menus and preferences. The sources and appearance variants are documented in [ProviderMarks-SOURCE.txt](Resources/ProviderMarks-SOURCE.txt).
+The application uses Apple platform frameworks and SF Symbols. The UniCodex logo is project artwork. Provider marks identify the selected service in model menus and preferences. Artwork sources, upstream attributions, and the bundled LobeHub license are documented in [ProviderMarks-SOURCE.txt](Resources/ProviderMarks-SOURCE.txt).

@@ -56,12 +56,19 @@ final class WorkbenchDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard workbench?.hasRunningWork == true else { return .terminateNow }
+        guard let workbench else { return .terminateNow }
+        let running = workbench.hasRunningWork
+        let queued = workbench.hasQueuedMessages
+        guard running || queued else { return .terminateNow }
+        let strings = UIStrings.current
         let alert = NSAlert()
-        alert.messageText = UIStrings.current.text("window.busy")
-        alert.informativeText = UIStrings.current.text("window.quit_detail")
-        alert.addButton(withTitle: UIStrings.current.text("window.keep_running"))
-        alert.addButton(withTitle: UIStrings.current.text("window.quit"))
+        alert.messageText = strings.text(running ? "window.busy" : "queue.quit_title")
+        var details: [String] = []
+        if running { details.append(strings.text("window.quit_detail")) }
+        if queued { details.append(strings.text("queue.quit_detail")) }
+        alert.informativeText = details.joined(separator: "\n")
+        alert.addButton(withTitle: strings.text("window.keep_running"))
+        alert.addButton(withTitle: strings.text(running ? "window.quit" : "queue.quit"))
         return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
 
@@ -74,7 +81,9 @@ final class WorkbenchDelegate: NSObject, NSApplicationDelegate {
     enum WorkbenchEntry {
         static func main() {
             switch Array(CommandLine.arguments.dropFirst()) {
-            case ["--import-provider-keys"]: exit(ProviderKeyImport.run())
+            case ["--import-provider-keys"]:
+                Task { exit(await ProviderKeyImport.run()) }
+                RunLoop.main.run()
             case ["--restore-provider-keys"]: exit(ProviderKeyImport.restore())
             case ["--mcp"]: AgentMCPStdio().run()
             case ["--mcp-config"]: print(WorkbenchMCPConfiguration.json)
@@ -90,6 +99,7 @@ final class WorkbenchDelegate: NSObject, NSApplicationDelegate {
         @State private var engineUpdate: CodexEngineUpdate
         @State private var appUpdate = UniCodexAppUpdate()
         @AppStorage(UIStrings.preference) private var language = UIStrings.system
+        @AppStorage(PreferencesSelection.key) private var preferencesSelection = PreferencesSelection.providers
         private var strings: UIStrings { UIStrings(selection: language) }
 
         init() {
@@ -116,13 +126,14 @@ final class WorkbenchDelegate: NSObject, NSApplicationDelegate {
             .windowResizability(.contentMinSize)
             .windowToolbarStyle(.unified)
             .commands {
+                ModelSearchCommands(title: strings.text("models.search_command"))
                 CommandGroup(replacing: .newItem) {
                     Button(strings.text("common.new_chat")) { withoutSessionAnimation { workbench.newConversation() } }
                         .keyboardShortcut("n", modifiers: [.command])
                 }
             }
             Settings {
-                TabView {
+                TabView(selection: $preferencesSelection) {
                     preferencesTab("settings.providers", systemImage: "point.3.connected.trianglepath.dotted") {
                         ProviderSettings(workbench: workbench)
                     }
@@ -150,6 +161,7 @@ final class WorkbenchDelegate: NSObject, NSApplicationDelegate {
                 .frame(width: 734, height: 530, alignment: .topLeading)
                 .navigationTitle(strings.text("settings.title"))
                 .tabItem { Label(strings.text(key), systemImage: systemImage) }
+                .tag(key)
         }
     }
 #endif
@@ -262,6 +274,7 @@ func withoutSessionAnimation(_ action: () -> Void) {
 
 struct WorkbenchWindow: View {
     let workbench: Workbench
+    @State private var modelSearch: ModelSearchPresentation?
     @AppStorage(WorkbenchTheme.preference) private var theme = WorkbenchTheme.ocean
 
     var body: some View {
@@ -269,8 +282,17 @@ struct WorkbenchWindow: View {
             SessionSidebar(workbench: workbench)
                 .navigationSplitViewColumnWidth(min: 205, ideal: 236, max: 320)
         } detail: {
-            SessionPane(workbench: workbench, session: workbench.selected)
+            SessionPane(workbench: workbench, session: workbench.selected, modelSearch: $modelSearch)
         }
+        .focusedSceneValue(
+            \.openModelSearch,
+            workbench.selected.isArchived || workbench.selected.isManaging
+                ? nil
+                : {
+                    modelSearch = ModelSearchPresentation(workbench: workbench)
+                }
+        )
+        .onChange(of: workbench.selected.id) { modelSearch = nil }
         .navigationSplitViewStyle(.balanced)
         .environment(\.workbenchTheme, theme)
         .tint(theme.accent)
@@ -282,8 +304,10 @@ private struct SessionPane: View {
     @Environment(\.uiStrings) private var strings
     let workbench: Workbench
     @Bindable var session: WorkbenchSession
-    @FocusState private var composerFocused: Bool
+    @Binding var modelSearch: ModelSearchPresentation?
+    @State private var composerFocusRequest = 0
     @State private var showingSessionInfo = false
+    @State private var showingQueue = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.workbenchTheme) private var theme
     @Namespace private var bottomGlass
@@ -321,8 +345,14 @@ private struct SessionPane: View {
                     .help(strings.text("session.choose_hint"))
                 }
             }
-            .onAppear { composerFocused = true }
-            .onChange(of: session.id) { _, _ in showingSessionInfo = false }
+            .onAppear { composerFocusRequest &+= 1 }
+            .onChange(of: session.id) {
+                showingSessionInfo = false
+                showingQueue = false
+            }
+            .onChange(of: session.queuedMessages.isEmpty) {
+                if session.queuedMessages.isEmpty { showingQueue = false }
+            }
     }
 
     private var sessionInfo: some View {
@@ -348,52 +378,10 @@ private struct SessionPane: View {
             }
     }
 
-    private var canConfigure: Bool { workbench.connection == .ready && !session.isActive && !session.isLoading }
-
     private var canSelectRoute: Bool { !session.isArchived && !session.isManaging }
 
     private var modelPicker: some View {
-        let profile = workbench.profile(for: session)
-        return Menu {
-            ForEach(workbench.providers.profiles) { candidate in
-                let models = workbench.models(for: candidate)
-                Menu {
-                    ForEach(models) { model in
-                        let route = ModelRoute(profileID: candidate.id, modelID: model.id)
-                        Button {
-                            workbench.selectRoute(route, in: session)
-                        } label: {
-                            if route == session.route {
-                                Label(model.name, systemImage: "checkmark")
-                            } else {
-                                Text(model.name)
-                            }
-                        }
-                    }
-                    if !workbench.providers.configured(candidate) { Text(strings.text("provider.require_key")) }
-                } label: {
-                    Label {
-                        Text(candidate.name)
-                    } icon: {
-                        ProviderMark.menuImage(for: candidate.kind)
-                    }
-                    .labelStyle(.titleAndIcon)
-                }
-                .disabled(models.isEmpty || !workbench.providers.configured(candidate))
-            }
-            Divider()
-            SettingsLink { Label(strings.text("provider.settings"), systemImage: "gear") }
-        } label: {
-            Label {
-                Text(session.modelID)
-            } icon: {
-                ProviderMark(kind: profile.kind)
-            }
-            .labelStyle(.titleAndIcon)
-        }
-        .disabled(!canSelectRoute)
-        .accessibilityLabel(strings.text("models.details", session.modelID, profile.name))
-        .help(strings.text("models.choose"))
+        ChatModelPicker(workbench: workbench, session: session, search: $modelSearch)
     }
 
     private var reasoningPicker: some View {
@@ -446,7 +434,10 @@ private struct SessionPane: View {
             Label(session.permissionMode.title, systemImage: session.permissionMode.symbol)
                 .labelStyle(.titleAndIcon)
         }
-        .disabled(!canConfigure || workbench.permissionModes.isEmpty)
+        .disabled(
+            !canSelectRoute || session.isLoading || workbench.connection != .ready || workbench.permissionModes.isEmpty
+        )
+        .accessibilityIdentifier("session-permission-mode")
         .accessibilityLabel(strings.text("permission.description", session.permissionMode.title))
         .help(session.permissionMode.description)
     }
@@ -466,7 +457,7 @@ private struct SessionPane: View {
             } actions: {
                 Button(strings.text("session.example_action")) {
                     session.draft = strings.text("session.example_prompt")
-                    composerFocused = true
+                    composerFocusRequest &+= 1
                 }
             }
         }
@@ -536,8 +527,23 @@ private struct SessionPane: View {
                 }
                 .padding(.horizontal, 5)
             }
+            if session.permissionUpdateID != nil {
+                Label(strings.text("permission.applying"), systemImage: "shield")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if session.permissionSyncFailed {
+                Label(strings.text("permission.live_failed", session.permissionMode.title), systemImage: "shield")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let running = session.runningPermissionMode, running != session.permissionMode {
+                Label(
+                    session.permissionMode == .alwaysApprove
+                        ? strings.text("permission.live_auto")
+                        : strings.text("permission.live_next", running.title, session.permissionMode.title),
+                    systemImage: "shield"
+                )
+                .font(.caption).foregroundStyle(.secondary)
+            }
             if !workbench.providers.configured(workbench.profile(for: session)) {
-                SettingsLink { Label(strings.text("provider.configure"), systemImage: "key") }
+                ProviderPreferencesButton(title: strings.text("provider.configure"), symbol: "key")
                     .buttonStyle(.link).font(.caption)
             } else if session.runningRoute.map({ $0 != session.route }) == true
                 || workbench.routeWillContinueHistory(in: session)
@@ -551,24 +557,61 @@ private struct SessionPane: View {
                 Label(strings.text("session.limited_context"), systemImage: "text.alignleft")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            TextEditor(text: $session.draft)
-                .font(TranscriptTypography.font()).scrollContentBackground(.hidden)
-                .frame(height: 62)
-                .focused($composerFocused)
-                .accessibilityLabel(strings.text("session.task"))
-                .overlay(alignment: .topLeading) {
-                    if session.draft.isEmpty {
-                        Text(session.isActive ? strings.text("session.next_task") : strings.text("session.prompt"))
-                            .font(TranscriptTypography.font()).foregroundStyle(.secondary)
-                            .padding(.leading, 5).padding(.top, 1)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                    }
+            if let goal = session.goal, session.isRunningGoal || workbench.collaborationMode(for: session) == .goal {
+                goalSummary(goal)
+            }
+            if let next = session.queuedMessages.first {
+                messageQueue(next)
+            }
+            if !session.attachments.isEmpty {
+                ComposerAttachmentsView(items: session.attachments) { item in
+                    session.attachments.removeAll { $0.id == item.id }
                 }
+                if session.attachments.contains(where: { $0.kind == .image }),
+                    workbench.model(for: session)?.supportsImages == false
+                {
+                    Label(strings.text("context.image_requires_vision"), systemImage: "photo.badge.exclamationmark")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            ComposerEditor(
+                session: session, focusRequest: composerFocusRequest, label: strings.text("session.task"),
+                attach: addContext, submit: { workbench.submitComposer(in: session) }
+            )
+            .id(session.id)
+            .frame(height: 62)
+            .overlay(alignment: .topLeading) {
+                if session.draft.isEmpty {
+                    Text(composerPlaceholder)
+                        .font(TranscriptTypography.font()).foregroundStyle(.secondary)
+                        .padding(.leading, 5).padding(.top, 1)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
             HStack(spacing: 8) {
+                Button(action: chooseContext) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .medium))
+                        .frame(width: 22, height: 22)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.borderless)
+                .help(strings.text("context.add"))
+                .accessibilityLabel(strings.text("context.add"))
+                .accessibilityIdentifier("add-context-attachment")
+                .disabled(session.isArchived || session.isManaging)
+                if session.attachmentImportsPending > 0 {
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel(strings.text("context.importing"))
+                }
                 if workbench.collaborationModes.count > 1 {
                     collaborationPicker
                 }
-                if (session.isActive && !session.awaitsInteraction) || session.isLoading {
+                if workbench.collaborationMode(for: session) == .goal && !session.isActive {
+                    GoalBudgetControl(workbench: workbench, session: session)
+                        .id(session.id)
+                }
+                if !reduceMotion && (session.showsWorkProgress || session.isLoading) {
                     ProgressView().controlSize(.small)
                 }
                 let status = session.status(using: strings)
@@ -576,28 +619,170 @@ private struct SessionPane: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
                 if session.isActive {
-                    Button(strings.text("common.stop"), systemImage: "stop.fill") { workbench.interrupt(in: session) }
-                        .buttonStyle(.bordered)
-                        .disabled(!workbench.canStop(in: session))
-                        .help(strings.text("session.stop_help"))
-                } else if session.draft.isEmpty && workbench.canImplementPlan(in: session) {
-                    Button(strings.text("mode.implement"), systemImage: "arrow.right") {
-                        workbench.implementPlan(in: session)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(theme.actionTint)
+                    Button(
+                        strings.text(session.isRunningGoal ? "goal.pause" : "common.stop"),
+                        systemImage: session.isRunningGoal ? "pause.fill" : "stop.fill"
+                    ) { workbench.interrupt(in: session) }
+                    .buttonStyle(.bordered)
+                    .disabled(!workbench.canStop(in: session) || session.changingGoal)
+                    .accessibilityIdentifier(session.isRunningGoal ? "goal-pause" : "turn-stop")
+                    .help(strings.text("session.stop_help"))
+                    sendButton
                 } else {
-                    Button(strings.text("common.send"), systemImage: "arrow.up") { workbench.send(in: session) }
+                    if session.interruptedModeID != nil {
+                        Button(strings.text("session.continue"), systemImage: "play.fill") {
+                            workbench.continueTurn(in: session)
+                        }
+                        .buttonStyle(.bordered)
+                        .fixedSize()
+                        .disabled(!workbench.canContinueTurn(in: session))
+                        .accessibilityIdentifier("turn-continue")
+                        .help(strings.text("session.continue_help"))
+                    }
+                    if session.draft.isEmpty && session.attachments.isEmpty && workbench.canImplementPlan(in: session) {
+                        Button(strings.text("mode.implement"), systemImage: "arrow.right") {
+                            workbench.implementPlan(in: session)
+                        }
                         .buttonStyle(.borderedProminent)
                         .tint(theme.actionTint)
-                        .keyboardShortcut(.return, modifiers: [.command])
-                        .disabled(!workbench.canSend(in: session))
+                    } else {
+                        sendButton
+                    }
                 }
             }
             .controlSize(.regular)
         }
         .padding(.vertical, 12)
         .padding(.horizontal, 15)
+    }
+
+    private func messageQueue(_ next: QueuedMessage) -> some View {
+        HStack(spacing: 8) {
+            Button(
+                strings.text(session.queuePaused ? "queue.paused" : "queue.waiting", session.queuedMessages.count),
+                systemImage: session.queuePaused ? "pause.circle" : "clock"
+            ) { showingQueue.toggle() }
+            .font(.caption.weight(.medium))
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .accessibilityIdentifier("queue-show")
+            .popover(isPresented: $showingQueue, arrowEdge: .top) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(session.queuedMessages) { message in
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if !message.text.isEmpty {
+                                        Text(verbatim: message.text)
+                                            .font(.callout).lineLimit(3)
+                                    }
+                                    if !message.attachments.isEmpty {
+                                        Label {
+                                            Text(verbatim: message.attachments.map(\.name).joined(separator: " · "))
+                                        } icon: {
+                                            Image(systemName: "paperclip")
+                                        }
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Button(strings.text("queue.remove"), systemImage: "xmark.circle") {
+                                    workbench.removeQueuedMessage(message.id, in: session)
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .help(strings.text("queue.remove"))
+                                .disabled(session.submittingQueuedMessageID == message.id)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(width: 300)
+                .frame(maxHeight: 240)
+            }
+            Text(verbatim: next.preview)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+            if session.queuePaused && !session.isActive {
+                Button(strings.text("queue.resume"), systemImage: "play.fill") {
+                    workbench.sendQueuedMessage(in: session)
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .disabled(!workbench.canSendQueuedMessage(in: session))
+                .accessibilityIdentifier("queue-resume")
+            }
+        }
+    }
+
+    private var sendButton: some View {
+        let queueing = session.isActive
+        let startsGoal = workbench.collaborationMode(for: session) == .goal
+        let title = strings.text(queueing ? "queue.add" : (startsGoal ? "goal.start" : "common.send"))
+        let symbol = queueing ? "clock" : (startsGoal ? "scope" : "arrow.up")
+        return Button {
+            workbench.submitComposer(in: session)
+        } label: {
+            HStack(spacing: 8) {
+                Label(title, systemImage: symbol)
+                Text(verbatim: "⌘↩︎")
+                    .font(.caption.weight(.medium))
+                    .opacity(0.8)
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(theme.actionTint)
+        .fixedSize()
+        .keyboardShortcut(.return, modifiers: [.command])
+        .disabled(queueing ? !workbench.canQueueMessage(in: session) : !workbench.canSend(in: session))
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(queueing ? "turn-queue" : (startsGoal ? "goal-start" : "turn-send"))
+    }
+
+    private var composerPlaceholder: String {
+        if session.isActive { return strings.text("session.next_task") }
+        if workbench.collaborationMode(for: session) == .goal {
+            return strings.text(
+                session.goal.map { $0.status != .complete } == true ? "goal.continue_hint" : "goal.prompt")
+        }
+        return strings.text(workbench.collaborationMode(for: session).isPlan ? "mode.plan_prompt" : "session.prompt")
+    }
+
+    private func goalSummary(_ goal: ThreadGoal) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: goal.status == .complete ? "checkmark.circle" : "scope")
+                .foregroundStyle(theme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    Text(strings.text("goal." + goal.status.rawValue)).font(.caption.weight(.semibold))
+                    if let budget = goal.tokenBudget {
+                        Text(strings.text("goal.budget_usage", goal.tokensUsed.formatted(), budget.formatted()))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+                Text(goal.objective).lineLimit(2).font(.callout).foregroundStyle(.secondary)
+                    .help(goal.objective).textSelection(.enabled)
+            }
+            Spacer(minLength: 4)
+            if !session.isActive && goal.status != .complete {
+                Button(strings.text("goal.resume"), systemImage: "play.fill") { workbench.resumeGoal(in: session) }
+                    .disabled(!workbench.canResumeGoal(in: session))
+                    .accessibilityIdentifier("goal-resume")
+            }
+            if !session.isActive {
+                Button(strings.text("goal.clear"), systemImage: "xmark.circle") { workbench.clearGoal(in: session) }
+                    .labelStyle(.iconOnly).help(strings.text("goal.clear"))
+                    .accessibilityIdentifier("goal-clear")
+            }
+        }
+        .controlSize(.small).buttonStyle(.borderless)
+        .disabled(session.changingGoal)
+        .accessibilityIdentifier("thread-goal")
     }
 
     private var collaborationPicker: some View {
@@ -620,7 +805,7 @@ private struct SessionPane: View {
         } label: {
             Label(title, systemImage: mode.symbol)
                 .font(.callout.weight(.medium))
-                .foregroundStyle(mode.isPlan ? theme.accent : .primary)
+                .foregroundStyle(mode == .standard ? .primary : theme.accent)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -629,6 +814,72 @@ private struct SessionPane: View {
         .accessibilityLabel(strings.text("mode.label"))
         .accessibilityValue(title)
         .help(changesNextTurn ? strings.text("mode.next", title) : strings.text("mode.help"))
+    }
+
+    private func chooseContext() {
+        let panel = NSOpenPanel()
+        panel.title = strings.text("context.add")
+        panel.prompt = strings.text("common.select")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = session.folder
+        let finished: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            addContext(panel.urls.map(ComposerSource.file))
+            if workbench.selected === session { composerFocusRequest &+= 1 }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: finished)
+        } else {
+            panel.begin(completionHandler: finished)
+        }
+    }
+
+    private func addContext(_ sources: [ComposerSource]) {
+        let target = session
+        guard !target.isArchived, !target.isManaging, !sources.isEmpty else { return }
+        let limit = ContextAttachment.maximumCount
+        let limitMessage = strings.text("context.limit", limit)
+        let clipboardName = strings.text("context.clipboard_image")
+        let existing = Set(target.attachments.map(\.id))
+        guard existing.count < limit else {
+            target.error = limitMessage
+            return
+        }
+        target.attachmentImportsPending += 1
+        Task { @MainActor in
+            defer { target.attachmentImportsPending -= 1 }
+            let (items, problem) = await Task.detached(priority: .userInitiated) {
+                var seen = existing
+                var items: [ContextAttachment] = []
+                var problem: String?
+                for source in sources {
+                    guard seen.count < limit else {
+                        problem = limitMessage
+                        break
+                    }
+                    do {
+                        let item: ContextAttachment
+                        switch source {
+                        case .file(let url): item = try .file(url)
+                        case .image(let data): item = try .clipboardImage(data, name: clipboardName)
+                        }
+                        if seen.insert(item.id).inserted { items.append(item) }
+                    } catch {
+                        if problem == nil { problem = error.localizedDescription }
+                    }
+                }
+                return (items, problem)
+            }.value
+            guard !target.isArchived, workbench.sessions.contains(where: { $0 === target }) else { return }
+            var seen = Set(target.attachments.map(\.id))
+            let new = items.filter { seen.insert($0.id).inserted }
+            let capacity = max(0, limit - target.attachments.count)
+            target.attachments.append(contentsOf: new.prefix(capacity))
+            if let problem { target.error = problem }
+            if new.count > capacity { target.error = limitMessage }
+        }
     }
 
     private func selectFolder() {
@@ -642,7 +893,7 @@ private struct SessionPane: View {
         let finished: (NSApplication.ModalResponse) -> Void = { result in
             if result == .OK, let location = panel.url {
                 withoutSessionAnimation { workbench.changeFolder(location, in: session) }
-                composerFocused = true
+                composerFocusRequest &+= 1
             }
         }
         if let window = NSApp.keyWindow {
@@ -677,7 +928,7 @@ private struct ApprovalPrompt: View {
             }
             if !approval.detail.isEmpty {
                 DisclosureGroup {
-                    LogExcerpt(text: approval.detail, maximumLines: 7)
+                    LogExcerpt(text: approval.detail, lines: LogLayout.visibleLines(in: approval.detail, limit: 7))
                 } label: {
                     Text(
                         approval.detail.split(whereSeparator: \.isNewline).first.map(String.init)

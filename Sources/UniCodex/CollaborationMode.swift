@@ -3,6 +3,8 @@ import Foundation
 struct CollaborationMode: Identifiable, Equatable {
     static let standard = Self(id: "default", name: "Default")
 
+    static let goal = Self(id: "goal", name: "Goal")
+
     let id: String
     let name: String
 
@@ -11,6 +13,7 @@ struct CollaborationMode: Identifiable, Equatable {
     var symbol: String {
         switch id {
         case "plan": "list.bullet.clipboard"
+        case Self.goal.id: "scope"
         case Self.standard.id: "hammer"
         default: "slider.horizontal.3"
         }
@@ -19,6 +22,7 @@ struct CollaborationMode: Identifiable, Equatable {
     func title(using strings: UIStrings) -> String {
         switch id {
         case "plan": strings.text("mode.plan")
+        case Self.goal.id: strings.text("mode.goal")
         case Self.standard.id: strings.text("mode.default")
         default: name
         }
@@ -44,6 +48,25 @@ struct CollaborationMode: Identifiable, Equatable {
             return Self(id: id, name: name)
         }
         return modes.filter { $0.id == standard.id } + modes.filter { $0.id != standard.id }
+    }
+}
+
+struct ThreadGoal: Decodable, Equatable {
+    enum Status: String, Decodable {
+        case active, paused, blocked, budgetLimited, usageLimited, complete
+    }
+
+    let threadId: String
+    let objective: String
+    let status: Status
+    let tokensUsed: Int
+    let tokenBudget: Int?
+
+    static func read(_ response: RPCObject) -> Self? {
+        guard let row = response["goal"] as? RPCObject,
+            let data = try? JSONSerialization.data(withJSONObject: row)
+        else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
     }
 }
 

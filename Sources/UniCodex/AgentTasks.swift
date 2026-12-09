@@ -2,12 +2,12 @@ import CryptoKit
 import Foundation
 
 enum AgentTaskStatus: String, Codable {
-    case starting, running, stopping, completed, failed, cancelled, interrupted
+    case starting, running, stopping, completed, failed, cancelled, interrupted, blocked
     case waitingApproval = "waiting_approval"
     case waitingInput = "waiting_input"
 
     var isFinished: Bool {
-        self == .completed || self == .failed || self == .cancelled || self == .interrupted
+        self == .completed || self == .failed || self == .cancelled || self == .interrupted || self == .blocked
     }
 }
 
@@ -17,6 +17,8 @@ struct AgentTaskRecord: Codable {
     let fingerprint: String
     let provider: String
     let model: String
+    var mode: String?
+    var goalStatus: String?
     var sessionID: String?
     var status: AgentTaskStatus = .starting
     var revision = 1
@@ -30,6 +32,8 @@ struct AgentTaskRecord: Codable {
         }
         var result: RPCObject = ["task_id": id, "status": status.rawValue, "revision": revision]
         result["session_id"] = sessionID
+        result["mode"] = mode
+        result["goal_status"] = goalStatus
         result["error"] = error
         if status.isFinished, limit > 0, let answer, !answer.isEmpty {
             let count = answer.count
@@ -91,8 +95,15 @@ final class AgentTaskStore {
         live[record.id] = record
     }
 
-    func update(_ id: String, status: AgentTaskStatus, sessionID: String?, answer: String?, error: String?) {
-        guard var record = live[id], record.status != status || record.sessionID != sessionID else { return }
+    func update(
+        _ id: String, status: AgentTaskStatus, sessionID: String?, answer: String?, error: String?,
+        goalStatus: String? = nil
+    ) {
+        guard var record = live[id],
+            record.status != status || record.sessionID != sessionID
+                || (goalStatus != nil && record.goalStatus != goalStatus)
+        else { return }
+        if let goalStatus { record.goalStatus = goalStatus }
         record.status = status
         record.sessionID = sessionID
         record.revision += 1
@@ -147,11 +158,13 @@ struct AgentDispatchArguments: Decodable {
     let model: String?
     let effort: String?
     let mode: String?
+    let goalTokenBudget: Int?
     let requestID: String?
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case prompt, workspace, provider, model, effort, mode
         case requestID = "request_id"
+        case goalTokenBudget = "goal_token_budget"
     }
 }
 

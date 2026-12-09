@@ -78,6 +78,7 @@ struct Approval: Identifiable {
     let reason: String
     let detail: String
     let options: [ApprovalOption]
+    let canAutomaticallyAcceptOnce: Bool
 
     var id: String { Self.key(for: wireID) }
 
@@ -93,6 +94,7 @@ struct Approval: Identifiable {
         reason = redact(params["reason"] as? String ?? "")
         let folder = params["cwd"] as? String
         let parts: [String?]
+        let knownRequest: Bool
         switch method {
         case "item/commandExecution/requestApproval":
             let network = params["networkApprovalContext"] as? RPCObject
@@ -104,8 +106,10 @@ struct Approval: Identifiable {
                 host != nil ? endpoint : params["command"] as? String ?? itemDetail, folder,
                 Self.describe(params["additionalPermissions"] as? RPCObject),
             ]
+            knownRequest = kind == "command" || kind == "writeStdin"
             options = Self.commandOptions(params, standardCommand: kind == "command", managedNetwork: host != nil)
         case "item/fileChange/requestApproval":
+            knownRequest = true
             title = "approval.files"
             parts = [params["grantRoot"] as? String, itemDetail]
             options = [
@@ -116,6 +120,7 @@ struct Approval: Identifiable {
         case "item/permissions/requestApproval":
             guard let permissions = params["permissions"] as? RPCObject else { return nil }
             let requested = permissions.filter { !($0.value is NSNull) }
+            knownRequest = !requested.isEmpty && Set(requested.keys).isSubset(of: ["fileSystem", "network"])
             title = "approval.add_permissions"
             parts = [Self.describe(requested), folder]
             options = [
@@ -128,6 +133,12 @@ struct Approval: Identifiable {
         default:
             return nil
         }
+        // Only accept one-off decisions the engine actually offers for recognized requests.
+        let advertised = params["availableDecisions"]
+        let offersAccept =
+            advertised == nil || advertised is NSNull
+            || (advertised as? [Any])?.contains { $0 as? String == "accept" } == true
+        canAutomaticallyAcceptOnce = knownRequest && offersAccept && options.contains { $0.scope == .once }
         detail = TranscriptEntry.boundedLog(parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n"))
     }
 

@@ -1,19 +1,29 @@
 import SwiftUI
 
+private enum ProviderSetupChoice: Hashable {
+    case provider(ProviderKind)
+    case cloud(HostedAPI)
+}
+
 struct ProviderSettings: View {
     @Environment(\.uiStrings) private var strings
     let workbench: Workbench
     @AppStorage(WorkbenchTheme.preference) private var theme = WorkbenchTheme.ocean
     @State private var editing: ProviderProfile
+    @State private var modelIDsText: String
     @State private var key = ""
+    @State private var catalogChecked = false
     @State private var result: String?
     @State private var failed = false
     @State private var saving = false
+    @State private var browsingProviders = false
     @State private var confirmingClear = false
 
     init(workbench: Workbench) {
         self.workbench = workbench
-        _editing = State(initialValue: workbench.providers.profile(workbench.providers.defaultProfileID) ?? .original)
+        let profile = workbench.providers.profile(workbench.providers.defaultProfileID) ?? .original
+        _editing = State(initialValue: profile)
+        _modelIDsText = State(initialValue: profile.customModels.joined(separator: ", "))
     }
 
     var body: some View {
@@ -22,25 +32,20 @@ struct ProviderSettings: View {
                 HStack {
                     Text(strings.text("provider.heading")).font(.headline)
                     Spacer()
-                    Menu {
-                        ForEach(ProviderKind.allCases) { kind in
-                            Button {
-                                add(kind)
-                            } label: {
-                                Label {
-                                    Text(kind.title)
-                                } icon: {
-                                    ProviderMark.menuImage(for: kind)
-                                }
-                                .labelStyle(.titleAndIcon)
-                            }
-                        }
+                    Button {
+                        browsingProviders.toggle()
                     } label: {
                         Image(systemName: "plus")
-                            .accessibilityLabel(strings.text("provider.add"))
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(strings.text("provider.add"))
+                    .accessibilityIdentifier("provider-add")
+                    .popover(isPresented: $browsingProviders, arrowEdge: .trailing) {
+                        ProviderBrowser(groups: providerGroups, prompt: strings.text("provider.search")) { kind in
+                            add(kind)
+                            browsingProviders = false
+                        }
+                    }
                     .help(strings.text("provider.add_help"))
                 }
                 .padding(.horizontal, 16).padding(.vertical, 14)
@@ -60,31 +65,66 @@ struct ProviderSettings: View {
             Form {
                 Section {
                     Label {
-                        Text(editing.kind.title)
+                        Text(editing.hostedService?.title ?? editing.kind.title)
                     } icon: {
-                        ProviderMark(kind: editing.kind, size: 20)
+                        ProviderMark(kind: editing.kind, hosted: editing.hostedService, size: 20)
                     }
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(theme.accent)
                     TextField(strings.text("provider.profile_name"), text: $editing.name)
-                    if editing.kind == .kimiCode {
-                        Picker(strings.text("provider.region"), selection: $editing.region) {
+                    if editing.kind == .openRouter {
+                        Text(strings.text("provider.free_route")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if editing.kind.hasRegions {
+                        Picker(
+                            strings.text("provider.region"),
+                            selection: Binding(
+                                get: { editing.region },
+                                set: {
+                                    editing.region = $0
+                                    editing.discoveredModels = nil
+                                    editing.verifiedModelIDs = nil
+                                    catalogChecked = false
+                                })
+                        ) {
                             ForEach(ProviderProfile.Region.allCases) { region in
                                 Text(region.title).tag(region)
                             }
                         }
                     }
                     if editing.kind == .compatible {
+                        Picker(
+                            strings.text("provider.protocol"),
+                            selection: Binding(
+                                get: { editing.customWireAPI ?? .responses }, set: { editing.customWireAPI = $0 }
+                            )
+                        ) {
+                            Text("Responses").tag(ProviderWireAPI.responses)
+                            Text("Chat Completions").tag(ProviderWireAPI.chatCompletions)
+                        }
                         TextField(
-                            "HTTPS Base URL", text: $editing.customURL, prompt: Text("https://api.example.com/v1"))
-                        TextField(
-                            strings.text("provider.model_ids"), text: customModels,
-                            prompt: Text(strings.text("provider.model_separator")))
-                        Text(strings.text("provider.responses_hint")).font(.caption).foregroundStyle(.secondary)
+                            "HTTPS Base URL", text: $editing.customURL,
+                            prompt: Text(verbatim: editing.hostedService?.example ?? "https://api.example.com/v1"))
+                        if let hosted = editing.hostedService {
+                            Text(strings.text("provider.hosted_" + hosted.rawValue)).font(.caption).foregroundStyle(
+                                .secondary)
+                        } else {
+                            Text(
+                                strings.text(
+                                    editing.customWireAPI == .chatCompletions
+                                        ? "provider.chat_hint" : "provider.responses_hint")
+                            )
+                            .font(.caption).foregroundStyle(.secondary)
+                        }
                     } else {
                         LabeledContent(strings.text("provider.endpoint")) {
                             Text(editing.endpoint).font(.caption.monospaced()).textSelection(.enabled)
                         }
+                    }
+                    if editing.kind.allowsCustomModels {
+                        TextField(
+                            strings.text("provider.model_ids"), text: customModels,
+                            prompt: Text(strings.text("provider.model_separator")))
                     }
                 }
 
@@ -109,6 +149,12 @@ struct ProviderSettings: View {
 
                 Section(strings.text("provider.models")) {
                     let available = workbench.models(for: editing)
+                    if editing.kind.supportsDiscovery {
+                        Button(strings.text("provider.refresh_models"), systemImage: "arrow.clockwise") {
+                            Task { await refreshModels() }
+                        }
+                        .disabled(key.isEmpty && !configured)
+                    }
                     if !editing.isOriginal && !available.isEmpty {
                         Picker(strings.text("provider.default_model"), selection: modelSelection(available: available))
                         {
@@ -147,6 +193,11 @@ struct ProviderSettings: View {
             }
             .formStyle(.grouped)
         }
+        .onChange(of: key) { catalogChecked = false }
+        .onChange(of: editing.id) {
+            catalogChecked = false
+            modelIDsText = editing.customModels.joined(separator: ", ")
+        }
         .disabled(saving)
         .confirmationDialog(
             strings.text("provider.remove_question"), isPresented: $confirmingClear, titleVisibility: .visible
@@ -155,6 +206,31 @@ struct ProviderSettings: View {
         } message: {
             Text(strings.text("provider.remove_details"))
         }
+    }
+
+    private var providerGroups: [ProviderChoiceGroup<ProviderSetupChoice>] {
+        let sections = Dictionary(grouping: ProviderKind.allCases) { kind in
+            switch kind {
+            case .openRouter: "provider.group_gateway"
+            case .compatible: "provider.group_custom"
+            default: "provider.group_direct"
+            }
+        }
+        return ["provider.group_gateway", "provider.group_direct", "provider.group_cloud", "provider.group_custom"]
+            .compactMap { section in
+                if section == "provider.group_cloud" {
+                    let entries = HostedAPI.allCases.map {
+                        ProviderChoice(
+                            id: ProviderSetupChoice.cloud($0), title: $0.title, kind: .compatible, hosted: $0)
+                    }
+                    return ProviderChoiceGroup(title: strings.text(section), entries: entries, id: section)
+                }
+                guard let kinds = sections[section] else { return nil }
+                let entries = kinds.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }.map {
+                    ProviderChoice(id: ProviderSetupChoice.provider($0), title: $0.title, kind: $0)
+                }
+                return ProviderChoiceGroup(title: strings.text(section), entries: entries, id: section)
+            }
     }
 
     private var configured: Bool {
@@ -166,8 +242,9 @@ struct ProviderSettings: View {
 
     private var customModels: Binding<String> {
         Binding(
-            get: { editing.customModels.joined(separator: ", ") },
+            get: { modelIDsText },
             set: {
+                modelIDsText = $0
                 editing.customModels = $0.components(separatedBy: CharacterSet(charactersIn: ",，\n"))
             })
     }
@@ -183,11 +260,12 @@ struct ProviderSettings: View {
     private func profileButton(_ profile: ProviderProfile) -> some View {
         Button {
             editing = profile
+            modelIDsText = profile.customModels.joined(separator: ", ")
             key = ""
             result = nil
         } label: {
             HStack(spacing: 9) {
-                ProviderMark(kind: profile.kind, size: 17)
+                ProviderMark(kind: profile.kind, hosted: profile.hostedService, size: 17)
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(profile.name).font(.callout.weight(profile.id == editing.id ? .semibold : .medium)).lineLimit(
@@ -212,12 +290,55 @@ struct ProviderSettings: View {
         .buttonStyle(.plain)
     }
 
-    private func add(_ kind: ProviderKind) {
+    private func add(_ choice: ProviderSetupChoice) {
+        let kind: ProviderKind
+        switch choice {
+        case .provider(let provider): kind = provider
+        case .cloud: kind = .compatible
+        }
+        if let id = kind.builtInProfileID, let existing = workbench.providers.profile(id),
+            !workbench.providers.configured(existing)
+        {
+            editing = existing
+            key = ""
+            result = nil
+            return
+        }
         editing = ProviderProfile(
             name: kind.title, kind: kind,
-            defaultModel: kind.builtInModels.first?.id ?? workbench.openAICatalog.first(where: \.isDefault)?.id ?? "")
+            defaultModel: kind.builtInModels.first?.id
+                ?? (kind == .openAI ? workbench.openAICatalog.first(where: \.isDefault)?.id ?? "" : ""))
+        if case .cloud(let hosted) = choice {
+            editing.hostedService = hosted
+            editing.name = hosted.title
+            editing.customWireAPI = .chatCompletions
+        }
         key = ""
         result = nil
+    }
+
+    private func refreshModels() async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            try await discoverModels()
+            result = strings.text("provider.refreshed", workbench.models(for: editing).count)
+            failed = false
+        } catch {
+            result = error.localizedDescription
+            failed = true
+        }
+    }
+
+    private func discoverModels() async throws {
+        let models = try await workbench.refreshCatalog(for: editing, key: key)
+        editing.discoveredModels = models
+        if editing.kind == .gemini { editing.verifiedModelIDs = models.map(\.id) }
+        catalogChecked = true
+        if !editing.definitions.contains(where: { $0.id == editing.defaultModel }) {
+            editing.defaultModel = editing.definitions.first?.id ?? ""
+        }
     }
 
     private func save() async {
@@ -225,8 +346,10 @@ struct ProviderSettings: View {
         saving = true
         defer { saving = false }
         do {
-            if editing.kind == .gemini, !key.isEmpty {
-                editing.verifiedModelIDs = try await GeminiAPI.availableModelIDs(using: key)
+            if editing.kind.supportsDiscovery && !key.isEmpty && !catalogChecked
+                && editing.customModels.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            {
+                try await discoverModels()
             }
             let available = workbench.models(for: editing)
             if editing.defaultModel.isEmpty, let first = available.first { editing.defaultModel = first.id }

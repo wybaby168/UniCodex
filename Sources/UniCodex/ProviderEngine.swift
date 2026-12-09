@@ -6,7 +6,8 @@ final class ProviderEnginePool {
         let profileID: String
         let endpoint: String
         let version: UUID?
-        let models: [String]
+        let models: [ProviderModel]
+        let usesChat: Bool
         let authorized: Bool
     }
 
@@ -26,11 +27,11 @@ final class ProviderEnginePool {
         let endpoint = paths.providerTestEndpoints[profile.kind] ?? profile.endpoint
         let identity = Identity(
             profileID: profile.id, endpoint: endpoint, version: profile.keyVersion,
-            models: profile.customModels, authorized: authorized)
+            models: profile.definitions, usesChat: profile.usesChatCompletions, authorized: authorized)
         if !authorized {
             let active = Identity(
                 profileID: profile.id, endpoint: endpoint, version: profile.keyVersion,
-                models: profile.customModels, authorized: true)
+                models: profile.definitions, usesChat: profile.usesChatCompletions, authorized: true)
             if let engine = engines[active], engine.isOpen { return engine }
         }
         if let engine = engines[identity], engine.isOpen { return engine }
@@ -43,9 +44,11 @@ final class ProviderEnginePool {
                 id: profile.engineProviderID, name: profile.kind.title, kind: profile.kind,
                 endpoint: endpoint, modelID: modelID, catalog: catalog, key: key
             )
-            if profile.kind == .gemini, let key, let upstream = URL(string: endpoint) {
-                let (transport, local) = try await GeminiTransport.start(
-                    key: key, upstream: upstream, models: profile.definitions)
+            if profile.kind == .gemini || profile.kind == .anthropic || profile.usesChatCompletions, let key,
+                let upstream = URL(string: endpoint)
+            {
+                let (transport, local) = try await ProviderTransport.start(
+                    kind: profile.kind, key: key, upstream: upstream, models: profile.definitions)
                 provider.endpoint = local.absoluteString
                 provider.key = transport.token
                 provider.transport = transport
@@ -77,7 +80,8 @@ final class ProviderEnginePool {
             let endpoint = paths.providerTestEndpoints[current.kind] ?? current.endpoint
             let stale =
                 identity.version != current.keyVersion || identity.endpoint != endpoint
-                || identity.models != current.customModels || !engine.isOpen
+                || identity.models != current.definitions || identity.usesChat != current.usesChatCompletions
+                || !engine.isOpen
             guard stale, !inUse.contains(where: { $0 === engine }) else { continue }
             engines.removeValue(forKey: identity)
             engine.stop()

@@ -4,20 +4,28 @@ struct PortableConversationContext {
     struct Message {
         let role: String
         let text: String
+        var images: [String] = []
+
         var item: RPCObject {
-            [
-                "type": "message", "role": role,
-                "content": [["type": role == "assistant" ? "output_text" : "input_text", "text": text]],
-            ]
+            let content: [RPCObject] =
+                [["type": role == "assistant" ? "output_text" : "input_text", "text": text]]
+                + images.map { ["type": "input_image", "image_url": $0] }
+            return ["type": "message", "role": role, "content": content]
         }
+
+        var byteCount: Int { images.reduce(text.utf8.count) { $0 + $1.utf8.count } }
     }
 
     let messages: [Message]
     let trimmed: Bool
 
-    init(_ snapshot: TranscriptSnapshot, omitting optimisticID: String?, contextWindow: Int) {
+    init(
+        _ snapshot: TranscriptSnapshot, omitting optimisticID: String?, contextWindow: Int, supportsImages: Bool = false
+    ) {
         let budget = min(220_000, max(8_000, contextWindow - 10_000))
         var available = budget
+        var imageBytesRemaining = supportsImages ? 16 * 1024 * 1024 : 0
+        var omittedImages = false
         var activityBudget = min(24_000, budget / 5)
         var reversed: [Message] = []
         var oldestIncluded = snapshot.records.count
@@ -35,20 +43,32 @@ struct PortableConversationContext {
                 text = "此前记录的工具结果（供参考）\n" + entry.text + (excerpt.isEmpty ? "" : "\n" + excerpt)
                 activityBudget -= text.utf8.count
             } else {
-                text = entry.text
+                text = entry.attachmentContext?.text ?? entry.text
             }
             let cost = text.utf8.count + 40
+            var images: [String] = []
+            for image in entry.attachmentContext?.images ?? [] {
+                let size = image.utf8.count
+                if size <= imageBytesRemaining {
+                    images.append(image)
+                    imageBytesRemaining -= size
+                } else {
+                    omittedImages = true
+                }
+            }
             if cost > available {
                 if entry.kind == .activity { continue }
                 clipped = true
                 if available > 600 {
                     reversed.append(
-                        .init(role: role, text: "［较早内容已省略］\n" + Self.byteSuffix(text, limit: available - 80)))
+                        .init(
+                            role: role, text: "［较早内容已省略］\n" + Self.byteSuffix(text, limit: available - 80),
+                            images: images))
                     oldestIncluded = index
                 }
                 break
             }
-            reversed.append(.init(role: role, text: text))
+            reversed.append(.init(role: role, text: text, images: images))
             available -= cost
             oldestIncluded = index
         }
@@ -60,7 +80,7 @@ struct PortableConversationContext {
             ordered.insert(.init(role: "user", text: "最初的任务\n" + String(entry.text.prefix(750))), at: 0)
         }
         messages = ordered
-        trimmed = clipped
+        trimmed = clipped || omittedImages
     }
 
     // Keep RPC frames comfortably within the app-server size limit.
@@ -69,7 +89,7 @@ struct PortableConversationContext {
         var batch: [RPCObject] = []
         var bytes = 0
         for message in messages {
-            let length = message.text.utf8.count
+            let length = message.byteCount
             if !batch.isEmpty && (batch.count == 48 || bytes + length > 96_000) {
                 batches.append(batch)
                 batch = []

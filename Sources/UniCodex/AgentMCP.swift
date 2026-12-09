@@ -269,7 +269,11 @@ final class AgentMCPStdio {
                 ],
                 "provider": ["type": "string"], "model": ["type": "string"], "effort": ["type": "string"],
                 "mode": [
-                    "type": "string", "description": "Collaboration mode ID from list_models. Defaults to default.",
+                    "type": "string",
+                    "description": "Mode from list_models. Use plan for a proposal or goal for a persistent objective.",
+                ],
+                "goal_token_budget": [
+                    "type": "integer", "minimum": 1, "description": "Optional token budget for goal mode.",
                 ],
                 "request_id": ["type": "string", "maxLength": 128],
             ], required: ["prompt"], readOnly: false, idempotent: false),

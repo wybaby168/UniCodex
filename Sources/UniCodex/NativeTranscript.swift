@@ -5,11 +5,36 @@ struct SessionTranscript: View {
     let session: WorkbenchSession
     @Environment(\.workbenchTheme) private var theme
     @Environment(\.uiStrings) private var strings
+    @State private var canJumpToBottom = false
+    @State private var jumpRequest = 0
 
     var body: some View {
         NativeTranscript(
             session: session, revision: session.revision, expanded: session.expandedOperations,
-            theme: theme, strings: strings)
+            theme: theme, strings: strings, canJumpToBottom: $canJumpToBottom, jumpRequest: jumpRequest
+        )
+        .overlay(alignment: .bottom) {
+            if canJumpToBottom {
+                Group {
+                    if #available(macOS 26, *) {
+                        jumpButton.buttonStyle(.glass)
+                    } else {
+                        jumpButton.buttonStyle(.bordered)
+                    }
+                }
+                .buttonBorderShape(.circle)
+                .controlSize(.large)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private var jumpButton: some View {
+        let title = strings.text("transcript.jump_to_bottom")
+        return Button(title, systemImage: "arrow.down") { jumpRequest &+= 1 }
+            .labelStyle(.iconOnly)
+            .help(title)
+            .accessibilityIdentifier("transcript-jump-to-bottom")
     }
 }
 
@@ -19,6 +44,8 @@ private struct NativeTranscript: NSViewRepresentable {
     let expanded: Set<String>
     let theme: WorkbenchTheme
     let strings: UIStrings
+    @Binding var canJumpToBottom: Bool
+    let jumpRequest: Int
 
     func makeCoordinator() -> TranscriptViewport { TranscriptViewport(session: session) }
 
@@ -29,7 +56,9 @@ private struct NativeTranscript: NSViewRepresentable {
     }
 
     func updateNSView(_ view: TranscriptScrollContainer, context: Context) {
-        context.coordinator.update(revision: revision, expanded: expanded, theme: theme, strings: strings)
+        context.coordinator.update(
+            revision: revision, expanded: expanded, theme: theme, strings: strings,
+            canJumpToBottom: $canJumpToBottom, jumpRequest: jumpRequest)
     }
 
     static func dismantleNSView(_ view: TranscriptScrollContainer, coordinator: TranscriptViewport) {
@@ -41,8 +70,18 @@ private final class TranscriptDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class TranscriptScrollView: NSScrollView {
+    // AppKit updates the style when the user's scrollbar preference or pointing device changes.
+    override var scrollerStyle: NSScroller.Style {
+        didSet {
+            autohidesScrollers = scrollerStyle == .overlay
+            tile()
+        }
+    }
+}
+
 private final class TranscriptScrollContainer: NSView {
-    let scrollView = NSScrollView()
+    let scrollView = TranscriptScrollView()
     let document = TranscriptDocumentView()
     private let progress = NSProgressIndicator()
     var onLayout: (() -> Void)?
@@ -51,10 +90,12 @@ private final class TranscriptScrollContainer: NSView {
         super.init(frame: .zero)
         scrollView.documentView = document
         scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
+        // Keep the legacy gutter reserved even when the transcript fits in the viewport.
+        scrollView.autohidesScrollers = scrollView.scrollerStyle == .overlay
         scrollView.drawsBackground = false
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsFrameChangedNotifications = true
         scrollView.isHidden = true
         addSubview(scrollView)
         progress.style = .spinning
@@ -88,7 +129,7 @@ private final class TranscriptScrollContainer: NSView {
 @MainActor
 private final class TranscriptViewport: NSObject {
     private struct MountedRow {
-        let id: String
+        let row: TranscriptLayoutRow
         let host: NSHostingView<AnyView>
     }
 
@@ -102,13 +143,16 @@ private final class TranscriptViewport: NSObject {
     private var dirtyFrom: Int? = 0
     private var revision: Int?
     private var expanded: Set<String> = []
-    private var shownExpansion: Set<String> = []
     private var theme = WorkbenchTheme.ocean
     private var strings: UIStrings?
     private var measuredWidth: CGFloat = 0
     private var viewportWidth: CGFloat = 0
     private var renderScheduled = false
     private var hasOpened = false
+    private var canJumpToBottom: Binding<Bool>?
+    private var jumpRequest = 0
+    private var followsBottom = false
+    private var resizingDocument = false
 
     init(session: WorkbenchSession) { self.session = session }
 
@@ -118,6 +162,9 @@ private final class TranscriptViewport: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(clipChanged(_:)),
             name: NSView.boundsDidChangeNotification, object: view.scrollView.contentView)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(clipResized(_:)),
+            name: NSView.frameDidChangeNotification, object: view.scrollView.contentView)
     }
 
     func detach() {
@@ -125,16 +172,22 @@ private final class TranscriptViewport: NSObject {
         worker?.cancel()
         view?.onLayout = nil
         view = nil
+        canJumpToBottom = nil
     }
 
-    func update(revision: Int, expanded: Set<String>, theme: WorkbenchTheme, strings: UIStrings) {
+    func update(
+        revision: Int, expanded: Set<String>, theme: WorkbenchTheme, strings: UIStrings,
+        canJumpToBottom: Binding<Bool>, jumpRequest: Int
+    ) {
+        self.canJumpToBottom = canJumpToBottom
         if self.revision != revision {
             self.revision = revision
             if let changed = session.takeChangedTranscriptRange() { invalidate(from: changed) }
         }
         if self.expanded != expanded {
+            followsBottom = false
             for key in self.expanded.symmetricDifference(expanded) {
-                let id = key.hasPrefix("tools:") ? String(key.dropFirst(6)) : key
+                let id = TranscriptLayout.expansionItemID(for: key)
                 if let index = session.transcriptPosition(of: id) { invalidate(from: index) }
             }
             self.expanded = expanded
@@ -145,6 +198,11 @@ private final class TranscriptViewport: NSObject {
             view?.updateAccessibility(using: strings)
             removeRows(atOrAfter: 0)
             scheduleRender()
+        }
+        if self.jumpRequest != jumpRequest {
+            self.jumpRequest = jumpRequest
+            followsBottom = true
+            scrollToBottom()
         }
         scheduleLayout()
     }
@@ -170,58 +228,93 @@ private final class TranscriptViewport: NSObject {
         let width = contentWidth
         let snapshot = session.transcriptSnapshot()
         let expansion = expanded
-        let first = width == measuredWidth ? rebuildStart(for: dirtyFrom) : 0
-        let start = first < rows.count ? rows[first].items.lowerBound : rows.last?.items.upperBound ?? 0
+        let sameWidth = width == measuredWidth
+        let first = sameWidth ? rebuildStart(for: dirtyFrom, in: snapshot) : 0
+        let start = first < rows.count ? rows[first].items.lowerBound : rows.last?.sectionEnd ?? 0
         let top =
             first < rows.count
             ? rows[first].top
             : rows.last.map { $0.bottom + TranscriptLayout.spacing } ?? TranscriptLayout.padding
+        let previous = sameWidth ? rows[first...] : []
         let task = Task.detached(priority: .userInitiated) {
-            TranscriptLayout.rows(in: snapshot, startingAt: start, top: top, width: width, expanded: expansion)
+            let settledReasoning = Dictionary(
+                uniqueKeysWithValues: previous.compactMap { row -> (Range<Int>, MessageTextSize)? in
+                    guard row.items.upperBound <= dirtyFrom, case .reasoning(let size) = row.content else { return nil }
+                    return (row.items, size)
+                })
+            return TranscriptLayout.rows(
+                in: snapshot, startingAt: start, top: top, width: width, expanded: expansion,
+                settledReasoning: settledReasoning)
         }
         worker = task
         Task { [weak self] in
             let measured = await task.value
             guard let self, !task.isCancelled, let view = self.view else { return }
             self.worker = nil
-            if width == self.contentWidth {
+            if width == self.contentWidth && expansion == self.expanded {
+                let follow = self.followsBottom && width == self.measuredWidth
                 self.rows.replaceSubrange(first..., with: measured)
                 self.source = snapshot
-                self.shownExpansion = expansion
                 self.measuredWidth = width
-                self.updateDocumentFrame()
+                self.updateDocumentFrame(follow: follow)
                 if !self.hasOpened && !self.rows.isEmpty {
                     self.hasOpened = true
-                    let scroll = view.scrollView
-                    let bottom = max(0, view.document.frame.height - scroll.contentView.bounds.height)
                     // Set the initial position while the new document is still hidden.
-                    scroll.contentView.scroll(to: NSPoint(x: 0, y: bottom))
-                    scroll.reflectScrolledClipView(scroll.contentView)
+                    self.scrollToBottom()
                     view.showTranscript()
                 }
-                self.render(refreshFrom: first)
+                self.render(refreshItemsFrom: dirtyFrom)
             } else {
-                self.invalidate(from: 0)
+                // A second click can supersede this measurement before it reaches the main thread.
+                self.invalidate(from: width == self.contentWidth ? start : 0)
             }
             self.scheduleLayout()
         }
     }
 
-    private func rebuildStart(for index: Int) -> Int {
-        let row = firstRow { $0.items.upperBound > index }
-        // An appended tool may join the previous group. Ordinary rows can keep their text view and selection.
-        if row > 0 && rows[row - 1].id.hasPrefix("tools:") { return row - 1 }
+    private func rebuildStart(for index: Int, in snapshot: TranscriptSnapshot) -> Int {
+        let row = firstRow { $0.sectionEnd > index }
+        // A tool or summary appended at a boundary can extend the preceding phase.
+        if row > 0, rows[row - 1].workEnd == index,
+            index < snapshot.records.count, snapshot.records[index].kind.belongsToWorkStage
+        {
+            return firstRow { $0.sectionEnd >= index }
+        }
         return row
     }
 
-    private func updateDocumentFrame() {
+    private func updateDocumentFrame(follow: Bool = false) {
         guard let view else { return }
         let height = (rows.last?.bottom ?? 0) + TranscriptLayout.padding
         let size = CGSize(width: viewportWidth, height: height)
-        if view.document.frame.size != size { view.document.setFrameSize(size) }
+        guard view.document.frame.size != size else { return }
+        resizingDocument = true
+        view.document.setFrameSize(size)
+        if follow { scrollToBottom() }
+        resizingDocument = false
     }
 
-    @objc private func clipChanged(_ notification: Notification) { scheduleRender() }
+    private func scrollToBottom() {
+        guard let view else { return }
+        let scroll = view.scrollView
+        let bottom = max(0, view.document.frame.height - scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: bottom))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    @objc private func clipChanged(_ notification: Notification) {
+        if followsBottom, !resizingDocument, let view,
+            view.document.frame.height - view.scrollView.documentVisibleRect.maxY > 2
+        {
+            followsBottom = false
+        }
+        scheduleRender()
+    }
+
+    @objc private func clipResized(_ notification: Notification) {
+        viewportResized()
+        scheduleRender()
+    }
 
     private func scheduleRender() {
         guard !renderScheduled else { return }
@@ -232,9 +325,13 @@ private final class TranscriptViewport: NSObject {
         }
     }
 
-    private func render(refreshFrom: Int? = nil) {
+    private func render(refreshItemsFrom: Int? = nil) {
         guard let view, let source, let strings else { return }
         let viewport = view.scrollView.documentVisibleRect
+        let showJump = hasOpened && view.document.frame.height - viewport.maxY > 64
+        if let canJumpToBottom, canJumpToBottom.wrappedValue != showJump {
+            canJumpToBottom.wrappedValue = showJump
+        }
         let overscan = min(480, viewport.height * 0.7)
         let first = firstRow { $0.bottom >= viewport.minY - overscan }
         let end = firstRow { $0.top > viewport.maxY + overscan }
@@ -246,17 +343,20 @@ private final class TranscriptViewport: NSObject {
         for index in visible {
             let row = rows[index]
             let host: NSHostingView<AnyView>
-            if let existing = mounted[index], existing.id == row.id {
+            if let existing = mounted[index], existing.row.id == row.id {
                 host = existing.host
-                if let refreshFrom, index >= refreshFrom {
+                if existing.row.content != row.content || existing.row.items != row.items
+                    || refreshItemsFrom.map({ row.items.upperBound > $0 }) == true
+                {
                     host.rootView = rowContent(row, source: source, strings: strings)
+                    mounted[index] = MountedRow(row: row, host: host)
                 }
             } else {
                 recycle(index)
                 host = reusable.popLast() ?? NSHostingView(rootView: AnyView(EmptyView()))
                 host.sizingOptions = []
                 host.rootView = rowContent(row, source: source, strings: strings)
-                mounted[index] = MountedRow(id: row.id, host: host)
+                mounted[index] = MountedRow(row: row, host: host)
                 view.document.addSubview(host)
             }
             let frame = NSRect(
@@ -267,7 +367,7 @@ private final class TranscriptViewport: NSObject {
 
     private func rowContent(_ row: TranscriptLayoutRow, source: TranscriptSnapshot, strings: UIStrings) -> AnyView {
         AnyView(
-            TranscriptHostedRow(row: row, source: source, session: session, expanded: shownExpansion)
+            TranscriptHostedRow(row: row, source: source, session: session)
                 .environment(\.workbenchTheme, theme)
                 .environment(\.uiStrings, strings)
                 .environment(\.locale, strings.locale)

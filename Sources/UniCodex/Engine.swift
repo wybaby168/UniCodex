@@ -15,6 +15,10 @@ struct EngineRequestError: LocalizedError {
     let code: Int?
     let message: String
     var errorDescription: String? { message }
+
+    func isUnknownMethod(_ method: String) -> Bool {
+        code == -32601 || (code == -32600 && message.contains("unknown variant `\(method)`"))
+    }
 }
 
 func redact(_ text: String) -> String {
@@ -108,9 +112,17 @@ struct EnginePaths {
     }
 
     func configure(_ process: Process, provider: DirectEngineProvider? = nil) throws {
+        let providerCredentials: Set<String> = [
+            "GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY",
+            "GROQ_API_KEY", "COHERE_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "CEREBRAS_API_KEY",
+            "PERPLEXITY_API_KEY", "NVIDIA_API_KEY", "DASHSCOPE_API_KEY", "ZAI_API_KEY", "ZHIPUAI_API_KEY",
+            "MINIMAX_API_KEY", "SILICONFLOW_API_KEY", "OPENROUTER_API_KEY", "ARK_API_KEY", "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN", "QIANFAN_API_KEY", "HUNYUAN_API_KEY", "TOKENHUB_API_KEY", "STEP_API_KEY",
+            "AZURE_OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "CLOUDFLARE_API_TOKEN",
+        ]
         var environment = ProcessInfo.processInfo.environment.filter {
             let name = $0.key
-            if name == "GOOGLE_API_KEY" || name == "GEMINI_API_KEY" { return false }
+            if providerCredentials.contains(name) { return false }
             return !["CODEX_", "OPENAI_", "KIMI_", "MOONSHOT_", "DEEPSEEK_", DirectEngineProvider.keyName]
                 .contains { name.hasPrefix($0) }
         }
@@ -152,10 +164,35 @@ struct EnginePaths {
                 arguments += ["-c", "web_search=\"disabled\""]
             }
         }
-        if let modelCatalog = provider?.catalog ?? modelCatalog {
-            arguments += ["-c", "model_catalog_json=" + (try tomlString(modelCatalog.path))]
+        if let catalog = provider?.catalog ?? modelCatalog {
+            let helper = binary.resolvingSymlinksInPath().deletingLastPathComponent()
+                .appendingPathComponent("codex-code-mode-host")
+            var effectiveCatalog = catalog
+            if !FileManager.default.isExecutableFile(atPath: helper.path) {
+                effectiveCatalog = try catalogForStandaloneEngine(catalog)
+                arguments += ["-c", "features.code_mode=false", "-c", "features.code_mode_only=false"]
+            }
+            arguments += ["-c", "model_catalog_json=" + (try tomlString(effectiveCatalog.path))]
         }
         process.arguments = arguments
+    }
+
+    /// A standalone CLI download omits the sibling host used by code_mode_only models.
+    /// Let Codex advertise and execute its native function tools when that host is absent.
+    private func catalogForStandaloneEngine(_ source: URL) throws -> URL {
+        let sourceData = try Data(contentsOf: source)
+        guard var catalog = try JSONSerialization.jsonObject(with: sourceData) as? RPCObject,
+            var models = catalog["models"] as? [RPCObject],
+            models.contains(where: { $0["tool_mode"] as? String == "code_mode_only" })
+        else { return source }
+        for index in models.indices where models[index]["tool_mode"] as? String == "code_mode_only" {
+            models[index].removeValue(forKey: "tool_mode")
+        }
+        catalog["models"] = models
+        let file = state.appendingPathComponent("native-tools-" + source.lastPathComponent)
+        let data = try JSONSerialization.data(withJSONObject: catalog, options: [.sortedKeys])
+        if (try? Data(contentsOf: file)) != data { try data.write(to: file, options: .atomic) }
+        return file
     }
 
     private func tomlString(_ value: String) throws -> String {
@@ -174,22 +211,25 @@ struct DirectEngineProvider {
     let modelID: String
     let catalog: URL?
     var key: String?
-    var transport: GeminiTransport? = nil
+    var transport: ProviderTransport? = nil
 }
 
-private struct EngineFrameBuffer {
+struct EngineFrameBuffer {
     private var buffer = Data()
     var isOverLimit: Bool { buffer.count > 32 * 1024 * 1024 }
 
     mutating func read(_ bytes: Data) -> [RPCObject] {
+        // The buffered prefix was already searched on the previous pipe read.
+        var searchStart = buffer.endIndex
         buffer.append(bytes)
         var frames: [RPCObject] = []
         var start = buffer.startIndex
-        while let end = buffer[start...].firstIndex(of: 10) {
+        while let end = buffer[searchStart...].firstIndex(of: 10) {
             if let frame = try? JSONSerialization.jsonObject(with: buffer[start..<end]) as? RPCObject {
                 frames.append(frame)
             }
             start = end + 1
+            searchStart = start
         }
         if start > buffer.startIndex { buffer.removeSubrange(..<start) }
         return frames
@@ -204,7 +244,7 @@ final class CodexConnection {
 
     private let process: Process
     private let providerSecret: String?
-    private let transport: GeminiTransport?
+    private let transport: ProviderTransport?
     private let input: FileHandle
     private struct PendingRequest {
         let completion: CheckedContinuation<RPCObject, Error>

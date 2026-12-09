@@ -5,11 +5,37 @@
 <p align="center">A native macOS workbench for coding agents built on the Codex engine.</p>
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="#build-and-install">Build and install</a> ·
+  <a href="https://github.com/wybaby168/UniCodex/releases/latest">Download for Mac</a> ·
+  <a href="#providers-and-models">Providers and models</a> ·
   <a href="#local-mcp">Local MCP</a>
 </p>
 
 UniCodex runs Codex coding sessions in the local folders you choose. Bring your own API keys, run several chats at once, and choose the provider, model, and reasoning level for each turn. Model calls go to the selected provider and use that provider’s API billing.
+
+## Providers and models
+
+UniCodex includes 24 direct API presets, four cloud deployment presets, and OpenRouter Free. You can add an HTTPS endpoint that speaks Responses or Chat Completions. The models available to you depend on the provider, account, and deployment.
+
+Open **Preferences → Providers**, then click **+** to find a provider and save its API key. You can refresh the model catalog for providers that support discovery. New keys are stored in the macOS Keychain.
+
+<p align="center">
+  <img src="docs/screenshots/provider-profiles-v1.13.7.webp" alt="UniCodex Providers preferences showing direct API profiles and the OpenRouter Free configuration" width="760">
+</p>
+
+The chat toolbar groups models by provider. Press **⇧⌘M** to find a model by name, ID, abbreviation, or pinyin. The reasoning menu shows the levels available for the selected model. A switch takes effect on the next turn of the same chat.
+
+<p align="center">
+  <img src="docs/screenshots/model-search-v1.13.7.webp" alt="UniCodex model search showing matching models across configured providers in an existing chat" width="920">
+</p>
+
+The screenshots show UniCodex 1.13.7 on macOS with sample profiles.
+
+| Connection | Available options |
+| --- | --- |
+| Direct APIs | OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Kimi Code, Moonshot AI, Alibaba Cloud Qwen, Z.ai, MiniMax, Volcengine/Doubao, Mistral, Cohere, Perplexity, Groq, Together AI, Fireworks AI, Cerebras, NVIDIA, SiliconFlow, Hugging Face, Baidu Qianfan, Tencent Hunyuan and StepFun |
+| OpenRouter Free | Bring an OpenRouter key to use `openrouter/free` or a listed free model with tool support. Availability and rate limits depend on OpenRouter and its upstream providers. |
+| Cloud deployments | Azure OpenAI with a resource URL and deployment name, Amazon Bedrock with a regional endpoint and Bedrock API key, Vertex AI with a project endpoint and OAuth access token, or Cloudflare Workers AI with an account endpoint and API token. |
+| Custom | Add an HTTPS base URL and model IDs, then choose Responses or Chat Completions. A coding session needs a model with function calling. |
 
 ## Demo
 
@@ -21,10 +47,12 @@ Continue the same chat with another provider and turn the previous answer into a
 
 ## What you can do
 
-- **Work in parallel.** Open multiple chats, let tasks run independently, and rename or archive work as you go.
-- **Plan and implement.** Choose an engine-supported collaboration mode by the message composer. In Plan mode, answer Codex’s clarifying questions and review its proposed plan. **Implement Plan** continues in the same chat using Default mode.
+- **Work in parallel.** Open multiple chats and let tasks run independently. Press **⌘↩** during a task to queue a follow-up with attachments. It sends after the current task completes successfully. You can also continue an interrupted task in the same chat.
+- **Plan and implement.** Choose an engine-supported collaboration mode by the message composer. In Plan mode, answer Codex’s clarifying questions and review its proposed plan. **Implement Plan** continues in the same chat using Default mode. With a goal-capable engine, choose **Goal** to track one objective across turns and pause or resume it.
 - **Switch models mid-conversation.** Pick a provider, model, and supported reasoning level for the next turn. Cross-provider continuations carry recent conversation context into the new engine.
-- **Work with long transcripts.** Select text across Markdown blocks, copy progress messages and replies, collapse tool output and reasoning summaries, and open local file links or reveal them in Finder.
+- **Add context to a message.** Paste a Finder selection or screenshot with **⌘V**, or click **+** to pick files and folders. A folder shares its top-level listing. A vision-capable model receives the image itself.
+- **Change permissions during a task.** Open the shield menu in the chat toolbar. Selecting **Always Allow** accepts eligible pending requests for this chat. The engine applies the new sandbox to its next turn.
+- **Work with long transcripts.** Read progress messages and answers as the work unfolds. Commands and reasoning summaries sit in one collapsible row per work stage. Select across Markdown blocks, copy messages, open local file links, and jump to the latest message.
 - **Delegate from another agent.** Send tasks over local MCP and follow their status by task ID.
 - **Use a native macOS interface.** SwiftUI and AppKit provide the window, menus, and transcript. Liquid Glass is available on macOS 26 and later. The interface supports English, Simplified Chinese, Japanese, Korean, German, French, and Russian.
 
@@ -32,7 +60,7 @@ Continue the same chat with another provider and turn the previous answer into a
 
 Download the universal ZIP for Apple silicon and Intel Macs running macOS 14 or later. Extract it and move **UniCodex.app** to **Applications**. [Download UniCodex](https://github.com/wybaby168/UniCodex/releases/latest)
 
-The v1.11.7 archive uses the maintainer’s signing certificate. It has no Apple notarization ticket, so Gatekeeper may block the first launch. You can also build locally.
+The v1.13.7 archive uses the maintainer’s signing certificate and has no Apple notarization ticket, so Gatekeeper may block the first launch. Compare the ZIP with **SHA256SUMS** from the release, or build locally using the instructions below.
 
 ### Build from source
 
@@ -49,18 +77,10 @@ This installs `/Applications/UniCodex.app`. The first build creates a local sign
 ### First run
 
 1. Open UniCodex. It uses its managed Codex engine or the engine bundled with ChatGPT in Applications. If the engine is missing, look under **Preferences → Updates → Codex Engine** and check for updates. Reopen UniCodex after the update is verified.
-2. Open **Preferences → Providers** from the sidebar gear or with **⌘,**. Select a provider profile and save its API key. For a new OpenAI key, add an OpenAI profile with **+**.
+2. Open **Preferences → Providers** from the sidebar gear or with **⌘,**. Select a provider profile and save its API key. Use **+** to add a new profile.
 3. Choose a working folder and a model in the chat toolbar, then send a task. Open **Appearance** to choose the app language and accent color.
 
-| Provider | Profile |
-| --- | --- |
-| OpenAI | Add an OpenAI profile with an API key |
-| DeepSeek | Configure the built-in DeepSeek profile |
-| Kimi Code | Configure the built-in profile and choose the service region |
-| Google Gemini | Configure the built-in Gemini profile |
-| Custom | Supply an HTTPS base URL that supports the Responses API and the model IDs to expose |
-
-New provider keys are stored in the local macOS Keychain. UniCodex uses an application-specific directory for its engine, workspaces, and session state.
+UniCodex stores its engine, workspaces, and session state in an application-specific directory.
 
 ## Updates
 
@@ -98,7 +118,7 @@ For example, an MCP client can pass these arguments to `dispatch_task` after con
 }
 ~~~
 
-Set `"mode": "plan"` to request a plan. Call `task_status` with the returned `task_id`. If it reports `waiting_input`, answer the question in the UniCodex chat. Approvals appear there too. The MCP connection runs locally under the current macOS user.
+Set `"mode": "plan"` to request a plan, or `"mode": "goal"` to pursue an objective. A goal can optionally include a positive integer `goal_token_budget`. Call `task_status` with the returned `task_id`. If it reports `waiting_input`, answer the question in the UniCodex chat. Approvals appear there too. The MCP connection runs locally under the current macOS user.
 
 ## Develop and verify
 
@@ -110,9 +130,10 @@ Set `"mode": "plan"` to request a plan. Call `task_status` with the returned `ta
 ~~~sh
 xcrun swift-format lint --strict --recursive Sources/UniCodex Tests
 python3 Tests/offline_check.py
+zsh Tests/UI/check_transcript_layout.sh
 ~~~
 
-The offline check uses the Codex engine bundled with ChatGPT in Applications by default. Set `WORKBENCH_TEST_CODEX_BINARY` to the path of another compatible Codex executable to test that engine. The test uses temporary workspaces and synthetic credentials.
+The offline check uses the Codex engine bundled with ChatGPT in Applications by default. Set `WORKBENCH_TEST_CODEX_BINARY` to the path of another compatible Codex executable to test that engine. The test uses temporary workspaces and synthetic credentials. The transcript check opens a native window with sample content and tests both macOS scrollbar styles.
 
 ## License
 

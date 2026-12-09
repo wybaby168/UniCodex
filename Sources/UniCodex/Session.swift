@@ -35,7 +35,7 @@ struct ThreadSummary {
 
 struct TranscriptEntry: Identifiable, Equatable, Codable, Sendable {
     enum Kind: String, Codable, Sendable { case user, answer, plan, progress, reasoning, activity }
-    enum ActivityState: String, Codable, Sendable { case running, failed, complete }
+    enum ActivityState: String, Codable, Sendable { case running, failed, complete, incomplete }
 
     var id: String
     let kind: Kind
@@ -44,9 +44,27 @@ struct TranscriptEntry: Identifiable, Equatable, Codable, Sendable {
     var isStreaming = false
     var activityState: ActivityState? = nil
     var document: MessageDocument? = nil
+    var attachmentContext: AttachmentContext?
+
+    struct AttachmentContext: Codable, Equatable, Sendable {
+        let text: String?
+        let images: [String]
+
+        init?(content: [RPCObject], summary: String) {
+            let fullText = content.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            text = fullText.isEmpty || fullText == summary ? nil : fullText
+            images = content.compactMap { part in
+                guard part["type"] as? String == "image", let url = part["url"] as? String,
+                    url.hasPrefix("data:image/")
+                else { return nil }
+                return url
+            }
+            if text == nil && images.isEmpty { return nil }
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, text, detail, isStreaming, activityState
+        case id, kind, text, detail, isStreaming, activityState, attachmentContext
     }
 
     var needsDocument: Bool {
@@ -55,7 +73,10 @@ struct TranscriptEntry: Identifiable, Equatable, Codable, Sendable {
 
     var estimatedBytes: Int {
         let textBytes = text.utf8.count
-        return 160 + textBytes + detail.utf8.count + (document == nil ? 0 : textBytes * 2)
+        let contextBytes =
+            (attachmentContext?.text?.utf8.count ?? 0)
+            + (attachmentContext?.images.reduce(0) { $0 + $1.utf8.count } ?? 0)
+        return 160 + textBytes + detail.utf8.count + contextBytes + (document == nil ? 0 : textBytes * 2)
     }
 
     func preparingDocument(in folder: URL) -> TranscriptEntry {
@@ -73,19 +94,20 @@ struct TranscriptEntry: Identifiable, Equatable, Codable, Sendable {
         self.isStreaming = isStreaming
     }
 
-    init?(_ data: RPCObject) {
+    init?(_ data: RPCObject, includeEmptyReasoning: Bool = false) {
         guard let type = data["type"] as? String, let id = data["id"] as? String else { return nil }
         switch type {
         case "userMessage":
-            let text = (data["content"] as? [RPCObject] ?? []).compactMap { $0["text"] as? String }
-                .joined(separator: "\n")
+            let content = data["content"] as? [RPCObject] ?? []
+            let text = ComposerAttachmentInput.displayText(from: content)
             self.init(id: id, kind: .user, text: text)
+            attachmentContext = AttachmentContext(content: content, summary: text)
         case "agentMessage":
             let kind: Kind = data["phase"] as? String == "commentary" ? .progress : .answer
             self.init(id: id, kind: kind, text: data["text"] as? String ?? "")
         case "reasoning":
             let summary = (data["summary"] as? [String] ?? []).filter { !$0.isEmpty }.joined(separator: "\n\n")
-            guard !summary.isEmpty else { return nil }
+            guard !summary.isEmpty || includeEmptyReasoning else { return nil }
             self.init(id: id, kind: .reasoning, text: summary)
         case "commandExecution":
             let parts = [data["command"] as? String, data["aggregatedOutput"] as? String].compactMap { $0 }
@@ -135,6 +157,17 @@ struct TranscriptEntry: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+struct QueuedMessage: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let text: String
+    let attachments: [ContextAttachment]
+
+    var preview: String {
+        let firstLine = text.split(whereSeparator: \.isNewline).first
+        return firstLine.map { String($0.prefix(160)) } ?? attachments.map(\.name).joined(separator: ", ")
+    }
+}
+
 @Observable @MainActor
 final class WorkbenchSession: Identifiable {
     static let recentEntryLimit = 96
@@ -164,10 +197,25 @@ final class WorkbenchSession: Identifiable {
     var runningRoute: ModelRoute?
     var collaborationModeID = CollaborationMode.standard.id
     var runningCollaborationModeID: String?
+    var goal: ThreadGoal?
+    var changingGoal = false
+    var isRunningGoal: Bool { runningCollaborationModeID == CollaborationMode.goal.id }
+    @ObservationIgnored var awaitingGoalContinuation = false
+    var goalTokenBudget: Int?
     var contextLimited = false
     var reasoningByModel: [String: String]
     var permissionMode: SessionPermissionMode = .workspace
+    var runningPermissionMode: SessionPermissionMode?
+    @ObservationIgnored var enginePermissionMode: SessionPermissionMode?
+    var permissionUpdateID: UUID?
+    var permissionSyncFailed = false
     var draft = ""
+    var attachments: [ContextAttachment] = []
+    var attachmentImportsPending = 0
+    var queuedMessages: [QueuedMessage] = []
+    var queuePaused = false
+    var submittingQueuedMessageID: UUID?
+    @ObservationIgnored var submittedDraft: (text: String, attachments: [ContextAttachment])?
     var isArchived = false
     var isManaging = false
     var loadState: LoadState = .ready
@@ -179,6 +227,7 @@ final class WorkbenchSession: Identifiable {
         case failed = "session.failed"
     }
     var finalStatus: FinalStatus?
+    var interruptedModeID: String?
     var error: String?
     var hasUnreadResult = false
     var approvals: [Approval] = []
@@ -188,6 +237,7 @@ final class WorkbenchSession: Identifiable {
     var expandedOperations: Set<String> = []
     private(set) var entries: [TranscriptEntry] = []
     private(set) var revision = 0
+    private var activeReasoningIDs = Set<String>()
 
     @ObservationIgnored var submissionID: String?
     @ObservationIgnored var runningConnection: CodexConnection?
@@ -209,7 +259,6 @@ final class WorkbenchSession: Identifiable {
     @ObservationIgnored private var deltas: [StreamKey: String] = [:]
     @ObservationIgnored private var summaryParts: [String: [Int: String]] = [:]
     @ObservationIgnored private var deltaFlush: Task<Void, Never>?
-    @ObservationIgnored private var streamingIDs: Set<String> = []
     @ObservationIgnored private var pendingDocuments = Set<String>()
     @ObservationIgnored private var documentWorker: Task<Void, Never>?
 
@@ -229,6 +278,12 @@ final class WorkbenchSession: Identifiable {
     var isActive: Bool { runState != .idle }
     var isLoading: Bool { loadState == .loading }
     var awaitsInteraction: Bool { !approvals.isEmpty || !inputRequests.isEmpty }
+    var showsWorkProgress: Bool {
+        switch runState {
+        case .starting, .running: !awaitsInteraction
+        case .idle, .stopping: false
+        }
+    }
     var proposedPlan: TranscriptEntry? {
         entries.reversed().prefix { $0.kind != .user }
             .first { $0.kind == .plan && !$0.isStreaming && !$0.text.isEmpty }
@@ -238,7 +293,8 @@ final class WorkbenchSession: Identifiable {
         return !timeline.records.isEmpty
     }
     var isEmptyDraft: Bool {
-        threadID == nil && entries.isEmpty && draft.isEmpty && pendingDraftName == nil && !isActive
+        threadID == nil && entries.isEmpty && draft.isEmpty && attachments.isEmpty && attachmentImportsPending == 0
+            && queuedMessages.isEmpty && pendingDraftName == nil && !isActive
     }
     func displayTitle(using strings: UIStrings) -> String {
         if threadID == nil, pendingDraftName == nil, title == "新对话" { return strings.text("common.new_chat") }
@@ -249,10 +305,15 @@ final class WorkbenchSession: Identifiable {
         if !inputRequests.isEmpty && isActive { return strings.text("question.waiting") }
         if !approvals.isEmpty && isActive { return strings.text("session.waiting") }
         switch runState {
-        case .starting: return strings.text("session.sending")
-        case .running: return strings.text("session.running")
+        case .starting: return strings.text(awaitingGoalContinuation ? "session.running" : "session.sending")
+        case .running:
+            if entries.contains(where: { $0.activityState == .running }) { return strings.text("transcript.executing") }
+            return strings.text(activeReasoningIDs.isEmpty ? "session.running" : "transcript.thinking")
         case .stopping: return strings.text("session.stopping")
-        case .idle: return isLoading ? strings.text("session.opening") : strings.text(finalStatus?.rawValue ?? "")
+        case .idle:
+            if isLoading { return strings.text("session.opening") }
+            if collaborationModeID == CollaborationMode.goal.id && goal != nil { return "" }
+            return strings.text(finalStatus?.rawValue ?? "")
         }
     }
 
@@ -269,8 +330,12 @@ final class WorkbenchSession: Identifiable {
 
     func transcriptPosition(of id: String) -> Int? { timeline.positions[id] }
 
-    func upsert(_ item: TranscriptEntry) {
+    func upsert(_ input: TranscriptEntry) {
         flushDeltas()
+        var item = input
+        if item.kind == .reasoning && item.text.isEmpty {
+            item.text = entry(item.id)?.text ?? ""
+        }
         insert(item)
         if !item.isStreaming { summaryParts.removeValue(forKey: item.id) }
         trimRecentEntries()
@@ -311,7 +376,6 @@ final class WorkbenchSession: Identifiable {
                     entries.append(.init(id: id, kind: key.kind, text: text, isStreaming: true))
                 }
                 if let index = positions[id] { markChanged(timeline.update(entries[index])) }
-                streamingIDs.insert(id)
             }
         }
         deltaOrder.removeAll(keepingCapacity: true)
@@ -322,18 +386,19 @@ final class WorkbenchSession: Identifiable {
 
     func settleOutput() {
         flushDeltas()
+        activeReasoningIDs.removeAll()
         summaryParts.removeAll(keepingCapacity: true)
-        if !streamingIDs.isEmpty {
-            for id in streamingIDs {
-                if let index = positions[id] {
-                    entries[index].isStreaming = false
-                    markChanged(timeline.update(entries[index]))
-                    prepareDocument(for: entries[index])
-                }
+        var changed = false
+        for index in entries.indices where entries[index].isStreaming || entries[index].activityState == .running {
+            if entries[index].activityState == .running {
+                entries[index].activityState = .incomplete
             }
-            streamingIDs.removeAll()
-            revision += 1
+            entries[index].isStreaming = false
+            markChanged(timeline.update(entries[index]))
+            prepareDocument(for: entries[index])
+            changed = true
         }
+        if changed { revision += 1 }
         trimRecentEntries()
     }
 
@@ -369,8 +434,8 @@ final class WorkbenchSession: Identifiable {
         deltaFlush = nil
         deltaOrder.removeAll()
         deltas.removeAll()
+        activeReasoningIDs.removeAll()
         summaryParts.removeAll()
-        streamingIDs.removeAll()
         pendingDocuments.removeAll()
         entries = []
         positions.removeAll()
@@ -387,6 +452,9 @@ final class WorkbenchSession: Identifiable {
         else {
             return false
         }
+        var item = item
+        item.attachmentContext = item.attachmentContext ?? entries[index].attachmentContext
+        confirmSubmittedInput()
         if let duplicate = positions[item.id], duplicate != index {
             entries.remove(at: index)
             rebuildIndex()
@@ -401,9 +469,27 @@ final class WorkbenchSession: Identifiable {
         return true
     }
 
+    func confirmSubmittedInput() {
+        submittedDraft = nil
+        if let id = submittingQueuedMessageID {
+            queuedMessages.removeAll { $0.id == id }
+            submittingQueuedMessageID = nil
+        }
+    }
+
     func removeUnacknowledgedInput() {
+        guard submittedDraft != nil || (runState == .starting && !agentTurnAcknowledged) else { return }
+        if let submittedDraft {
+            if draft.isEmpty {
+                draft = submittedDraft.text
+            } else if !submittedDraft.text.isEmpty {
+                draft = submittedDraft.text + "\n\n" + draft
+            }
+            let submittedIDs = Set(submittedDraft.attachments.map(\.id))
+            attachments = submittedDraft.attachments + attachments.filter { !submittedIDs.contains($0.id) }
+            self.submittedDraft = nil
+        }
         guard let id = optimisticID, let index = positions[id] else { return }
-        if draft.isEmpty { draft = entries[index].text }
         entries.remove(at: index)
         if let changed = timeline.remove(id) { markChanged(changed) }
         optimisticID = nil
@@ -411,9 +497,13 @@ final class WorkbenchSession: Identifiable {
     }
 
     private func insert(_ input: TranscriptEntry) {
+        if input.kind == .reasoning, input.isStreaming != activeReasoningIDs.contains(input.id) {
+            if input.isStreaming { activeReasoningIDs.insert(input.id) } else { activeReasoningIDs.remove(input.id) }
+        }
         guard !input.text.isEmpty else { return }
         var item = input
         if let index = positions[item.id] {
+            item.attachmentContext = item.attachmentContext ?? entries[index].attachmentContext
             if item.needsDocument && entries[index].text == item.text {
                 item.document = entries[index].document
             }
@@ -422,7 +512,6 @@ final class WorkbenchSession: Identifiable {
             positions[item.id] = entries.count
             entries.append(item)
         }
-        if item.isStreaming { streamingIDs.insert(item.id) } else { streamingIDs.remove(item.id) }
         markChanged(timeline.update(item))
         revision += 1
         prepareDocument(for: item)
@@ -468,7 +557,7 @@ final class WorkbenchSession: Identifiable {
         var evicted = Set<String>()
         for entry in entries.dropLast() {
             guard count > Self.recentEntryLimit || bytes > Self.recentEstimatedByteLimit else { break }
-            guard !streamingIDs.contains(entry.id), entry.id != optimisticID,
+            guard !entry.isStreaming, entry.id != optimisticID,
                 entry.activityState != .running
             else { continue }
             do { try timeline.store(entry) } catch { break }

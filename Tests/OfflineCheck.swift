@@ -6,7 +6,15 @@ struct OfflineCheck {
     @MainActor
     static func main() async throws {
         signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments[1] == "--live-openrouter" {
+            try await ProviderChecks.live(directory: CommandLine.arguments[2], catalog: CommandLine.arguments[3])
+            return
+        }
+        try ProviderChecks.catalog()
+        try ComposerAttachmentChecks.run()
         let scratch = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        try checkActivityStatus(in: scratch)
+        try checkWorkStages(in: scratch)
         try checkEngineCleanup(in: scratch.appendingPathComponent("Engine Updates", isDirectory: true))
         try checkAppRelease()
         let credential = scratch.appendingPathComponent("test-credentials.json")
@@ -23,7 +31,7 @@ struct OfflineCheck {
         let base = String(CommandLine.arguments[2].dropLast(3))
         let binary =
             ProcessInfo.processInfo.environment["WORKBENCH_TEST_CODEX_BINARY"]
-            .map { URL(fileURLWithPath: $0) } ?? CodexEngineFiles.bundled
+            .map { URL(fileURLWithPath: $0) } ?? EnginePaths.local.binary
         let paths = EnginePaths(
             // Exercise the URL shape that the engine updater used for a freshly staged home.
             codexHome: scratch.appendingPathComponent("engine", isDirectory: false),
@@ -31,6 +39,7 @@ struct OfflineCheck {
             modelCatalog: URL(fileURLWithPath: CommandLine.arguments[3]),
             providerTestEndpoints: [
                 .deepSeek: base + "/deepseek", .kimiCode: base + "/kimi/coding/v1", .gemini: base + "/google",
+                .openRouter: base + "/openrouter", .groq: base + "/groq", .anthropic: base + "/anthropic",
             ]
         )
         let suite = "local.codex-api-workbench.check." + UUID().uuidString
@@ -50,6 +59,7 @@ struct OfflineCheck {
         try require(desk.sessions.contains { $0 === a }, "Creating a draft discarded an explicitly named draft")
         try await desk.delete(disposableDraft)
         try require(desk.selected === a && a.title == "会话管理验收 A", "Deleting a draft did not select a valid session")
+        desk.selectCollaborationMode("plan", in: a)
         desk.selectReasoning("high", in: a)
         a.draft = "OFFLINE_PARALLEL_A"
         desk.send(in: a)
@@ -88,7 +98,8 @@ struct OfflineCheck {
         desk.interrupt(in: a)
         try await waitFor("Only A is interrupted") { !a.isActive && a.finalStatus == .stopped }
         try require(
-            b.isActive && desk.selected === a && desk.numberRunning == 1,
+            b.isActive && desk.selected === a && desk.numberRunning == 1 && desk.canContinueTurn(in: a)
+                && !desk.canContinueTurn(in: b),
             "Interrupt affected a separate thread")
         try Data().write(to: scratch.appendingPathComponent("release-B"))
         try await waitFor("B finishes in the background") { !b.isActive && b.finalStatus == .completed }
@@ -165,7 +176,10 @@ struct OfflineCheck {
             top: TranscriptLayout.padding, width: 700, expanded: [])
         try require(
             approvalSession.entries.contains { $0.kind == .reasoning && $0.text.hasPrefix("先核对") }
-                && blocks.contains { $0.id.hasPrefix("tools:") && $0.items.count == 2 },
+                && blocks.contains { row in
+                    guard case .work(let summary) = row.content else { return false }
+                    return summary.tools == 2 && approvalSnapshot.records[row.items].contains { $0.kind == .reasoning }
+                },
             "Reasoning summary or grouped tool activity was lost")
 
         desk.selectPermissionMode(.alwaysApprove, in: approvalSession)
@@ -192,6 +206,31 @@ struct OfflineCheck {
         try require(
             !FileManager.default.fileExists(atPath: scratch.appendingPathComponent("permission-return.txt").path),
             "The denied action was executed")
+        approvalSession.draft = "OFFLINE_APPROVAL_SWITCH"
+        desk.send(in: approvalSession)
+        try await waitFor("Live permission control remains available at an approval") {
+            !approvalSession.approvals.isEmpty
+        }
+        desk.selectPermissionMode(.alwaysApprove, in: approvalSession)
+        let switchedFile = scratch.appendingPathComponent("permission-switch-1.txt")
+        try await waitFor("Pending and subsequent approvals use the new session choice") {
+            FileManager.default.fileExists(atPath: switchedFile.path)
+        }
+        try require(
+            approvalSession.isActive && approvalSession.runningPermissionMode == .workspace
+                && b.permissionMode == .workspace, "An active sandbox or another session was changed")
+        desk.selectPermissionMode(.workspace, in: approvalSession)
+        try Data().write(to: scratch.appendingPathComponent("release-SWITCH"))
+        try await waitFor("Switching back restores the next manual decision in the same turn") {
+            approvalSession.approvals.contains { $0.detail.contains("permission-switch-2.txt") }
+        }
+        if let pending = approvalSession.approvals.first(where: { $0.detail.contains("permission-switch-2.txt") }) {
+            desk.resolve(pending, in: approvalSession, choosing: .decline)
+        }
+        try await waitFor("Live approval regression completes") { !approvalSession.isActive }
+        try require(
+            !FileManager.default.fileExists(atPath: scratch.appendingPathComponent("permission-switch-2.txt").path),
+            "A manual decline after changing mode was ignored")
         let approvalThread = approvalSession.threadID
         desk.selectPermissionMode(.alwaysApprove, in: approvalSession)
         desk.selectCollaborationMode("plan", in: approvalSession)
@@ -251,6 +290,32 @@ struct OfflineCheck {
         try require(
             !savedB.isArchived && savedB.title == "会话管理验收 B 已恢复" && savedB.folder.path == bFolder.path,
             "Unarchive lost history, title or workspace")
+        archiveDesk.focus(savedA)
+        try await waitFor("Interrupted history opens for continuation") { savedA.loadState == .ready }
+        try require(
+            savedA.interruptedModeID == "plan" && archiveDesk.canContinueTurn(in: savedA)
+                && !archiveDesk.canContinueTurn(in: savedB),
+            "An interrupted turn did not restore its Continue action after restart")
+        archiveDesk.selectCollaborationMode("default", in: savedA)
+        let unsentFile = aFolder.appendingPathComponent("unsubmitted.txt")
+        try Data("UNSENT_ATTACHMENT_PROOF".utf8).write(to: unsentFile)
+        let nextDraft = "UNSENT_DRAFT_PROOF"
+        savedA.draft = nextDraft
+        savedA.attachments = [try ContextAttachment.file(unsentFile)]
+        let attachments = savedA.attachments
+        archiveDesk.continueTurn(in: savedA)
+        archiveDesk.continueTurn(in: savedA)
+        try await waitFor("Continued task completes") { !savedA.isActive }
+        let resumedUsers = savedA.entries.filter { $0.kind == .user }
+        try require(
+            savedA.threadID == aThread && savedA.folder == aFolder && resumedUsers.count == 2
+                && savedA.entries.last?.text == "stream RESUME_A complete"
+                && savedA.draft == nextDraft && savedA.attachments == attachments
+                && savedA.collaborationModeID == "default" && !archiveDesk.canContinueTurn(in: savedA),
+            "Continue lost the original chat or changed the next draft: \(savedA.error ?? "unexpected result")")
+        print(
+            "PASS: stopped Plan turn reopened and continued with its history, retaining an independent text and attachment draft"
+        )
         try await checking("delete restored thread") { try await archiveDesk.delete(savedB) }
         try await waitFor("Other test conversation can be archived") { archiveDesk.canMoveOrDelete(savedA) }
         try await checking("archive other thread") { try await archiveDesk.setArchived(savedA, true) }
@@ -269,12 +334,97 @@ struct OfflineCheck {
             "PASS: rename saved and draft conversations; archive and restore across restart; permanently delete active and archived fixture records; existing regressions"
         )
         try await checkLongTranscript(in: archiveDesk, folder: bFolder)
+        try await checkMessageQueue(in: archiveDesk, folder: bFolder)
         try await checkAgentDispatch(in: archiveDesk, paths: paths, folder: bFolder)
         archiveDesk.close()
         try await checkProviderHandoff(paths: paths, scratch: scratch, folder: bFolder, defaults: defaults)
     }
 
     @MainActor
+    private static func checkWorkStages(in folder: URL) throws {
+        let chat = WorkbenchSession(folder: folder, modelID: "fixture", reasoningByModel: [:])
+        let items: [(String, TranscriptEntry.Kind)] = [
+            ("prompt", .user), ("initial-thought", .reasoning), ("initial-tool", .activity),
+            ("update", .progress), ("command", .activity), ("reason", .reasoning), ("edit", .activity),
+            ("partial", .answer), ("another-thought", .reasoning), ("plan", .plan),
+            ("final", .answer), ("next-prompt", .user), ("next-command", .activity),
+        ]
+        for (id, kind) in items {
+            var entry = TranscriptEntry(id: id, kind: kind, text: id, detail: kind == .activity ? "log output" : "")
+            entry.activityState = id == "command" ? .failed : nil
+            entry.isStreaming = id == "reason"
+            chat.upsert(entry)
+        }
+        let snapshot = chat.transcriptSnapshot()
+        func layout(_ expanded: Set<String>) -> [TranscriptLayoutRow] {
+            TranscriptLayout.rows(
+                in: snapshot, startingAt: 0, top: TranscriptLayout.padding, width: 650, expanded: expanded)
+        }
+        let closed = layout([])
+        try require(
+            closed.map(\.id) == [
+                "prompt", "work:initial-thought", "update", "work:command", "partial", "work:another-thought",
+                "plan", "final", "next-prompt", "work:next-command",
+            ],
+            "Work was split by tool type or grouped across a visible message")
+        guard case .work(let summary) = closed[3].content else { throw WorkbenchError("Missing work summary") }
+        try require(
+            summary.tools == 2 && summary.incompleteTools == 1 && summary.isThinking
+                && closed[3].height == TranscriptLayout.disclosureHeight,
+            "The mixed work stage lost state or expanded itself")
+        let opened = layout(["work:command", "command"])
+        try require(
+            Array(opened.map(\.id)[3...7]) == ["work:command", "command", "reason", "edit", "partial"]
+                && opened[3].top == closed[3].top && opened[3].height == closed[3].height
+                && opened[4].content == .activity(showLog: true) && opened[6].content == .activity(showLog: false),
+            "Opening work changed the header or lost the chronological order of details")
+    }
+
+    @MainActor
+    private static func checkActivityStatus(in folder: URL) throws {
+        let session = WorkbenchSession(folder: folder, modelID: "fixture", reasoningByModel: [:])
+        let strings = UIStrings(selection: "en")
+        session.runState = .running("live")
+        let reasoning = TranscriptEntry(
+            ["id": "reasoning", "type": "reasoning", "summary": [String]()], includeEmptyReasoning: true)!
+        var started = reasoning
+        started.isStreaming = true
+        session.upsert(started)
+        try require(
+            session.entries.isEmpty && session.showsWorkProgress
+                && session.status(using: strings) == strings.text("transcript.thinking"),
+            "Empty reasoning start should show thinking status without an empty transcript row")
+        session.appendDelta(id: started.id, text: "A visible summary.", summaryIndex: 0)
+        session.upsert(reasoning)
+        try require(
+            session.entries.first?.text == "A visible summary."
+                && session.transcriptSnapshot().records.first?.isStreaming == false
+                && session.status(using: strings) == strings.text("session.running"),
+            "Completing streamed reasoning lost its summary or left the thinking indicator active")
+        let command = TranscriptEntry([
+            "id": "command", "type": "commandExecution", "status": "inProgress", "command": "pwd",
+        ])!
+        session.upsert(command)
+        try require(
+            session.status(using: strings) == strings.text("transcript.executing"),
+            "The live command did not change the phase to executing")
+        session.approvals = [
+            Approval(
+                wireID: 1, method: "item/commandExecution/requestApproval", params: ["turnId": "live"], itemDetail: nil
+            )!
+        ]
+        try require(
+            !session.showsWorkProgress && session.status(using: strings) == strings.text("session.waiting"),
+            "Waiting for approval should pause the execution indicator")
+        session.clearRequests()
+        session.settleOutput()
+        session.runState = .idle
+        try require(
+            !session.showsWorkProgress && session.transcriptSnapshot().records.last?.activity?.state == .incomplete,
+            "Ending a turn left an unfinished command running in the transcript")
+        print("PASS: empty reasoning starts, reasoning completion, execution, approval wait, and interruption")
+    }
+
     private static func checkMarkdown(in folder: URL) throws {
         let markdown = """
             # 发布说明
@@ -422,6 +572,95 @@ struct OfflineCheck {
     }
 
     @MainActor
+    private static func checkMessageQueue(in desk: Workbench, folder: URL) async throws {
+        let scratch = folder.deletingLastPathComponent()
+        func release(_ marker: String) throws {
+            try Data().write(to: scratch.appendingPathComponent("release-" + marker))
+        }
+        let file = folder.appendingPathComponent("OFFLINE_QUEUE_FILE.txt")
+        try Data("QUEUED_FILE_CONTENT".utf8).write(to: file)
+        let attachment = try ContextAttachment.file(file)
+        let chat = desk.newConversation(in: folder)
+        chat.draft = "OFFLINE_QUEUE_HOLD"
+        desk.submitComposer(in: chat)
+        try await waitFor("Initial turn is streaming") { chat.entries.contains { $0.text == "stream QUEUE_HOLD" } }
+        let thread = chat.threadID
+        for message in ["OFFLINE_QUEUE_FIRST", "OFFLINE_QUEUE_REMOVED"] {
+            chat.draft = message
+            desk.submitComposer(in: chat)
+        }
+        let removed = chat.queuedMessages.last!
+        chat.attachments = [attachment]
+        desk.submitComposer(in: chat)
+        desk.removeQueuedMessage(removed.id, in: chat)
+        try require(
+            chat.queuedMessages.map(\.text) == ["OFFLINE_QUEUE_FIRST", ""]
+                && chat.draft.isEmpty && chat.attachments.isEmpty
+                && chat.entries.filter { $0.kind == .user }.count == 1,
+            "Queued messages were sent early or were not separated from the composer")
+        chat.draft = "UNSENT_QUEUE_DRAFT"
+        chat.attachments = [attachment]
+        let other = desk.newConversation(in: folder)
+
+        try release("QUEUE_HOLD")
+        try await waitFor("First queued turn starts in the same chat") {
+            chat.entries.contains { $0.text == "stream QUEUE_FIRST" }
+        }
+        try require(
+            chat.queuedMessages.count == 1 && chat.entries.filter { $0.kind == .user }.count == 2,
+            "The attachment-only message started before the first queued turn completed")
+        try release("QUEUE_FIRST")
+        try await waitFor("Second queued turn completes") { !chat.isActive }
+        try require(
+            chat.finalStatus == .completed && chat.entries.last?.text == "stream QUEUE_FILE complete"
+                && chat.queuedMessages.isEmpty && chat.threadID == thread && desk.selected === other
+                && chat.draft == "UNSENT_QUEUE_DRAFT" && chat.attachments == [attachment],
+            "Queue draining changed the selected chat or lost a draft, attachment, or thread")
+
+        other.draft = "OFFLINE_QUEUE_STOP"
+        desk.submitComposer(in: other)
+        try await waitFor("Turn to stop is streaming") { other.entries.contains { $0.text == "stream QUEUE_STOP" } }
+        other.draft = "OFFLINE_QUEUE_AFTER_STOP"
+        desk.submitComposer(in: other)
+        desk.interrupt(in: other)
+        try await waitFor("Interrupted turn stops") { !other.isActive && other.finalStatus == .stopped }
+        try release("QUEUE_STOP")
+        other.draft = "OFFLINE_QUEUE_MANUAL"
+        desk.submitComposer(in: other)
+        try await waitFor("Independent manual turn completes") { !other.isActive }
+        try require(
+            other.entries.last?.text == "stream QUEUE_MANUAL complete" && other.queuePaused
+                && other.queuedMessages.map(\.text) == ["OFFLINE_QUEUE_AFTER_STOP"],
+            "An interrupted queue unexpectedly sent during a manual turn")
+        desk.sendQueuedMessage(in: other)
+        try await waitFor("Paused queue sent explicitly") { !other.isActive }
+        try require(
+            other.queuedMessages.isEmpty && other.entries.last?.text == "stream QUEUE_AFTER_STOP complete",
+            "An explicitly resumed queue did not send")
+
+        other.draft = "OFFLINE_QUEUE_MISSING_HOLD"
+        desk.submitComposer(in: other)
+        try await waitFor("Turn before missing attachment is streaming") {
+            other.entries.contains { $0.text == "stream QUEUE_MISSING_HOLD" }
+        }
+        other.attachments = [attachment]
+        desk.submitComposer(in: other)
+        try FileManager.default.removeItem(at: file)
+        try release("QUEUE_MISSING_HOLD")
+        try await waitFor("Unaccepted queued input remains after attachment error") {
+            !other.isActive && other.error != nil && other.queuePaused
+        }
+        try require(
+            other.queuedMessages.first?.attachments == [attachment]
+                && other.entries.last?.text == "stream QUEUE_MISSING_HOLD complete" && desk.hasQueuedMessages,
+            "A failed submission discarded its queued input or left an unsent transcript entry")
+        if let failed = other.queuedMessages.first { desk.removeQueuedMessage(failed.id, in: other) }
+        print(
+            "PASS: FIFO queued messages, attachment-only input, background delivery, cancellation, and retry boundaries"
+        )
+    }
+
+    @MainActor
     private static func checkProviderHandoff(
         paths: EnginePaths, scratch: URL, folder: URL,
         defaults: UserDefaults
@@ -431,12 +670,15 @@ struct OfflineCheck {
         defer { desk.close() }
         desk.connect()
         try await waitFor("Provider test startup") { desk.connection == .ready }
+        try await ProviderChecks.offline(desk: desk, folder: folder)
         let deep = desk.providers.profiles.first { $0.kind == .deepSeek }!
         let kimi = desk.providers.profiles.first { $0.kind == .kimiCode }!
         let gemini = desk.providers.profiles.first { $0.kind == .gemini }!
         try desk.providers.save(deep, key: "sk-offline-deepseek-only")
         try desk.providers.save(kimi, key: "sk-offline-kimi-only")
         try desk.providers.save(gemini, key: "offline-synthetic-google")
+
+        try await ContextFlowChecks.run(desk: desk, folder: folder)
 
         let chat = desk.newConversation(in: folder)
         try await desk.rename(chat, to: "跨供应商会话验收")
@@ -566,7 +808,7 @@ struct OfflineCheck {
         let models = try await call("list_models", ["provider": ProviderProfile.originalID])
         try require(
             (models["providers"] as? [RPCObject])?.count == 1 && models["default_provider"] as? String != nil
-                && Set(models["modes"] as? [String] ?? []).isSuperset(of: ["default", "plan"]),
+                && Set(models["modes"] as? [String] ?? []).isSuperset(of: ["default", "plan", "goal"]),
             "MCP did not list available models")
         let args: RPCObject = [
             "prompt": "OFFLINE_MCP_TASK", "workspace": folder.path, "request_id": "mcp-test",
@@ -620,6 +862,82 @@ struct OfflineCheck {
                 && desk.selected === original,
             "MCP cancellation failed: \(acknowledgement["status"] ?? "missing") -> \(cancelled["status"] ?? "missing")")
         print("PASS: local MCP dispatch, idempotency, default permissions, compact results, and cancellation")
+
+        let goalArgs: RPCObject = [
+            "prompt": "OFFLINE_GOAL_FIXTURE_SWITCH", "workspace": folder.path, "mode": "goal",
+            "model": "gpt-6.2-sol", "effort": "low", "goal_token_budget": 100_000,
+            "request_id": "native-goal",
+        ]
+        let goalReceipt = try await call("dispatch_task", goalArgs)
+        guard let goalID = goalReceipt["task_id"] as? String,
+            let goalSession = desk.sessions.first(where: { $0.agentTaskID == goalID })
+        else { throw WorkbenchError("Goal was not dispatched") }
+        try await waitFor("Native goal is running") {
+            goalSession.entries.contains { $0.text == "stream GOAL_HOLD" } || !goalSession.isActive
+        }
+        try require(
+            goalSession.goal?.status == .active && goalSession.goal?.tokenBudget == 100_000
+                && goalSession.isActive, "Native goal failed to start: \(goalSession.error ?? "no engine error")")
+        let report = try await call("task_status", ["task_id": goalID])
+        try require(report["goal_status"] as? String == "active", "Missing native goal status")
+        _ = try await call("cancel_task", ["task_id": goalID])
+        try await waitFor("Goal paused and in-flight turn stopped") {
+            !goalSession.isActive && !goalSession.changingGoal
+        }
+        let paused = try await call("task_status", ["task_id": goalID])
+        try require(
+            goalSession.goal?.status == .paused && paused["status"] as? String == "cancelled"
+                && desk.canResumeGoal(in: goalSession) && !desk.canContinueTurn(in: goalSession),
+            "Stopping a goal should pause native continuations: \(paused)")
+        try await desk.setGoalBudget(150_000, in: goalSession)
+        try require(
+            goalSession.goal?.tokenBudget == 150_000 && goalSession.goal?.status == .paused,
+            "Editing a paused goal’s budget should not resume it")
+        try await desk.setGoalBudget(nil, in: goalSession)
+        try require(goalSession.goal?.tokenBudget == nil, "Clearing a budget left the old limit in place")
+        let goalThread = goalSession.threadID
+        try Data().write(to: paths.codexHome.deletingLastPathComponent().appendingPathComponent("release-GOAL_HOLD"))
+        desk.selectModel("gpt-6.1-sol", in: goalSession)
+        desk.selectReasoning("low", in: goalSession)
+        desk.resumeGoal(in: goalSession)
+        try await waitFor("Native goal completes on a later turn") { !goalSession.isActive }
+        try require(
+            goalSession.goal?.status == .complete && goalSession.threadID == goalThread
+                && goalSession.entries.contains { $0.text.contains("GOAL_DONE") },
+            "Resumed goal did not complete: \(goalSession.goal?.status.rawValue ?? "none") · \(goalSession.error ?? "no error")"
+        )
+        goalSession.releaseTranscript()
+        desk.openHistory(in: goalSession)
+        try await waitFor("Reload goal") { goalSession.loadState == .ready }
+        try require(
+            goalSession.goal?.objective == "OFFLINE_GOAL_FIXTURE_SWITCH",
+            "The objective did not survive a history reload")
+        desk.clearGoal(in: goalSession)
+        try await waitFor("Clear persisted goal") { goalSession.goal == nil && !goalSession.changingGoal }
+        var uninterruptedGoal = goalArgs
+        uninterruptedGoal["request_id"] = "second-native-goal"
+        uninterruptedGoal["prompt"] = "OFFLINE_GOAL_FIXTURE_FRESH"
+        let second = try await call("dispatch_task", uninterruptedGoal)
+        guard let secondID = second["task_id"] as? String,
+            let secondSession = desk.sessions.first(where: { $0.agentTaskID == secondID })
+        else { throw WorkbenchError("Missing second goal receipt") }
+        try await waitFor("A turn in the second goal streams") {
+            secondSession.entries.contains { $0.text == "stream GOAL_STEP_FRESH" }
+        }
+        desk.selectCollaborationMode(CollaborationMode.standard.id, in: secondSession)
+        secondSession.draft = "OFFLINE_QUEUE_AFTER_GOAL"
+        desk.submitComposer(in: secondSession)
+        try Data().write(
+            to: paths.codexHome.deletingLastPathComponent().appendingPathComponent("release-GOAL_STEP_FRESH"))
+        let done = try await call("task_status", ["task_id": secondID, "wait_seconds": 20])
+        try require(
+            done["goal_status"] as? String == "complete" && done["status"] as? String == "completed"
+                && (done["answer"] as? String)?.contains("GOAL_DONE") == true,
+            "MCP must monitor until the objective completes across turns: \(done)")
+        try await waitFor("Queued message sends only after native goal completes") {
+            !secondSession.isActive && secondSession.entries.last?.text == "stream QUEUE_AFTER_GOAL complete"
+        }
+        print("PASS: native goal dispatch, status, pause, resume, automatic turns, completion, reload and clear")
 
         let originalMode = original.collaborationModeID
         let planning = try await call(
@@ -725,7 +1043,17 @@ struct OfflineCheck {
                 ],
             ] as [Any],
         ]
-        let options = Approval(wireID: "1", method: approvalMethod, params: raw, itemDetail: nil)?.options ?? []
+        let standard = Approval(wireID: "1", method: approvalMethod, params: raw, itemDetail: nil)
+        let options = standard?.options ?? []
+        func automatic(_ overrides: RPCObject) -> Bool {
+            let params = raw.merging(overrides) { _, value in value }
+            return Approval(wireID: "1", method: approvalMethod, params: params, itemDetail: nil)?
+                .canAutomaticallyAcceptOnce == true
+        }
+        try require(
+            standard?.canAutomaticallyAcceptOnce == true && !automatic(["availableDecisions": ["acceptForSession"]])
+                && !automatic(["kind": "futureCommand"]) && !automatic(["availableDecisions": "accept"]),
+            "Automatic approval exceeded the engine's offered decisions or known request semantics")
         let rule = options.first { $0.scope == .rule }?.result["decision"] as? RPCObject
         try require(
             rule?["acceptWithExecpolicyAmendment"] != nil && !options.contains { $0.scope == .session },
@@ -734,6 +1062,12 @@ struct OfflineCheck {
             wireID: 1, method: "item/permissions/requestApproval",
             params: ["turnId": "test", "permissions": ["network": ["enabled": true]]],
             itemDetail: nil)
+        let unknownPermission = Approval(
+            wireID: 2, method: "item/permissions/requestApproval",
+            params: ["turnId": "test", "permissions": ["futureCapability": true]], itemDetail: nil)
+        try require(
+            extra?.canAutomaticallyAcceptOnce == true && unknownPermission?.canAutomaticallyAcceptOnce == false,
+            "Automatic approval accepted an unknown permission scope")
         try require(
             extra?.options.first { $0.scope == .session }?.result["scope"] as? String == "session"
                 && Approval.key(for: 1) != Approval.key(for: "1"), "Permission scope or request identity was lost")
@@ -866,7 +1200,7 @@ struct OfflineCheck {
     }
 }
 
-private final class FixtureKeys: ProfileKeyStore {
+final class FixtureKeys: ProfileKeyStore {
     private var values: [String: String] = [:]
     func read(_ id: String) throws -> String {
         guard let value = values[id] else { throw WorkbenchError("Missing test key.") }

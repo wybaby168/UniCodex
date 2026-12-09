@@ -1,20 +1,33 @@
 import Foundation
 import Network
 
-/// A private loopback transport for the embedded Codex engine. Only this
-/// object holds the Google key, and it sends native requests straight to Gemini.
-final class GeminiTransport: @unchecked Sendable {
+private protocol ProviderReplyStream {
+    mutating func begin() throws -> Data
+    mutating func consume(_ chunk: RPCObject) throws -> Data
+    mutating func finish() throws -> Data
+    mutating func fail(_ message: String) -> Data
+}
+
+extension GeminiResponse: ProviderReplyStream {}
+extension ProviderChatResponse: ProviderReplyStream {}
+extension AnthropicReply: ProviderReplyStream {}
+
+/// A loopback-only, authenticated bridge between Codex Responses and the
+/// selected provider's API. The upstream key never leaves this process.
+final class ProviderTransport: @unchecked Sendable {
     let token = UUID().uuidString + UUID().uuidString
 
+    private let kind: ProviderKind
     private let key: String
     private let upstream: URL
     private let models: [String: ProviderModel]
     private let client = GeminiAPI.session(timeout: 90)
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "api-workbench.gemini-transport", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "api-workbench.provider-transport", qos: .userInitiated)
     private var connections: [ObjectIdentifier: NWConnection] = [:]
 
-    private init(key: String, upstream: URL, models: [ProviderModel]) throws {
+    private init(kind: ProviderKind, key: String, upstream: URL, models: [ProviderModel]) throws {
+        self.kind = kind
         self.key = key
         self.upstream = upstream
         self.models = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
@@ -24,8 +37,10 @@ final class GeminiTransport: @unchecked Sendable {
         listener = try NWListener(using: parameters)
     }
 
-    static func start(key: String, upstream: URL, models: [ProviderModel]) async throws -> (GeminiTransport, URL) {
-        let transport = try GeminiTransport(key: key, upstream: upstream, models: models)
+    static func start(kind: ProviderKind, key: String, upstream: URL, models: [ProviderModel]) async throws -> (
+        ProviderTransport, URL
+    ) {
+        let transport = try ProviderTransport(kind: kind, key: key, upstream: upstream, models: models)
         do {
             let port = try await withTaskCancellationHandler {
                 try await transport.listen()
@@ -50,7 +65,7 @@ final class GeminiTransport: @unchecked Sendable {
                     if let port = self.listener.port {
                         continuation.resume(returning: port.rawValue)
                     } else {
-                        continuation.resume(throwing: WorkbenchError("无法打开 Gemini 本机接口。"))
+                        continuation.resume(throwing: WorkbenchError("Unable to open the local provider connection."))
                     }
                 case .waiting(let error), .failed(let error):
                     self.listener.stateUpdateHandler = nil
@@ -118,32 +133,25 @@ final class GeminiTransport: @unchecked Sendable {
             guard let object = try JSONSerialization.jsonObject(with: body) as? RPCObject,
                 let modelID = object["model"] as? String, let model = models[modelID]
             else {
-                throw HTTPFailure(status: 400, message: "请选择此 Google 配置支持的 Gemini 模型。")
+                throw HTTPFailure(status: 400, message: "Select a model configured for this provider.")
             }
-            let request = try GeminiRequest(object, model: model)
-            var url = URLComponents(
-                url: upstream.appendingPathComponent("models")
-                    .appendingPathComponent(model.id + ":streamGenerateContent"), resolvingAgainstBaseURL: false)!
-            url.queryItems = [.init(name: "alt", value: "sse")]
-            var google = GeminiAPI.request(at: url.url!, key: key)
-            google.httpMethod = "POST"
-            google.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            google.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            google.httpBody = try JSONSerialization.data(withJSONObject: request.payload)
-            let (bytes, response) = try await client.bytes(for: google)
+            let (request, reply) = try translate(object, model: model)
+            let (bytes, response) = try await client.bytes(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 502
             if status != 200 {
                 let detail = try await errorDetail(from: bytes)
                 throw HTTPFailure(
                     status: status,
-                    message: [GeminiAPI.message(for: status), detail].filter { !$0.isEmpty }.joined(separator: " "))
+                    message: [
+                        kind == .gemini ? GeminiAPI.message(for: status) : "\(kind.title) · HTTP \(status)", detail,
+                    ].filter { !$0.isEmpty }.joined(separator: " "))
             }
             try await send(
                 Data(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
                         .utf8),
                 to: connection)
-            await relay(bytes, request: request, to: connection)
+            await relay(bytes, initial: reply, to: connection)
         } catch is CancellationError {
             return
         } catch let error as HTTPFailure {
@@ -151,26 +159,67 @@ final class GeminiTransport: @unchecked Sendable {
         } catch let error as WorkbenchError {
             try? await sendError(error.localizedDescription, status: 400, to: connection)
         } catch {
-            try? await sendError("无法连接 Google Gemini。\(error.localizedDescription)", status: 502, to: connection)
+            try? await sendError("\(kind.title) · \(error.localizedDescription)", status: 502, to: connection)
         }
     }
 
-    private func relay(_ bytes: URLSession.AsyncBytes, request: GeminiRequest, to connection: NWConnection) async {
-        var reply = GeminiResponse(request)
+    private func translate(_ object: RPCObject, model: ProviderModel) throws -> (URLRequest, any ProviderReplyStream) {
+        var request: URLRequest
+        let reply: any ProviderReplyStream
+        let payload: RPCObject
+        if kind == .gemini {
+            let translated = try GeminiRequest(object, model: model)
+            var url = URLComponents(
+                url: upstream.appendingPathComponent("models").appendingPathComponent(
+                    model.id + ":streamGenerateContent"), resolvingAgainstBaseURL: false)!
+            url.queryItems = [.init(name: "alt", value: "sse")]
+            request = GeminiAPI.request(at: url.url!, key: key)
+            payload = translated.payload
+            reply = GeminiResponse(translated)
+        } else {
+            let translated = try ProviderChatRequest(object, model: model, kind: kind)
+            if kind == .anthropic {
+                request = URLRequest(url: upstream.appendingPathComponent("messages"))
+                request.setValue(key, forHTTPHeaderField: "x-api-key")
+                request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                payload = try AnthropicMessages.payload(translated)
+                reply = AnthropicReply(translated)
+            } else {
+                request = URLRequest(url: upstream.appendingPathComponent("chat/completions"))
+                request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+                payload = translated.payload
+                reply = ProviderChatResponse(translated)
+            }
+        }
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return (request, reply)
+    }
+
+    private func relay(_ bytes: URLSession.AsyncBytes, initial: any ProviderReplyStream, to connection: NWConnection)
+        async
+    {
+        var reply = initial
         do {
             try await send(reply.begin(), to: connection)
             var event = ""
             for try await line in bytes.lines where line.hasPrefix("data:") {
+                let field = line.dropFirst(5)
+                if field.trimmingCharacters(in: .whitespaces) == "[DONE]" { break }
                 if !event.isEmpty { event.append("\n") }
-                event.append(contentsOf: line.dropFirst(5))
-                guard event.utf8.count < 8 * 1024 * 1024 else { throw WorkbenchError("Gemini 返回的单条事件过大。") }
+                event.append(contentsOf: field)
+                guard event.utf8.count < 8 * 1024 * 1024 else {
+                    throw WorkbenchError("Provider stream event exceeds the supported size.")
+                }
                 if let chunk = try? JSONSerialization.jsonObject(with: Data(event.utf8)) as? RPCObject {
                     let update = try reply.consume(chunk)
                     if !update.isEmpty { try await send(update, to: connection) }
                     event.removeAll(keepingCapacity: true)
                 }
             }
-            guard event.isEmpty else { throw WorkbenchError("Gemini 返回了无法识别的流事件。") }
+            guard event.isEmpty else { throw WorkbenchError("Invalid provider stream event.") }
             try await send(reply.finish(), to: connection)
         } catch is CancellationError {
             return
@@ -199,7 +248,7 @@ final class GeminiTransport: @unchecked Sendable {
         let lines = header.components(separatedBy: "\r\n")
         let target = lines.first?.split(separator: " ") ?? []
         guard target.count == 3, target[0] == "POST", target[1].split(separator: "?").first == "/responses" else {
-            throw HTTPFailure(status: 404, message: "无效的 Gemini 本机请求地址。")
+            throw HTTPFailure(status: 404, message: "Invalid local provider endpoint.")
         }
         var fields: [String: String] = [:]
         for line in lines.dropFirst() {
@@ -210,7 +259,7 @@ final class GeminiTransport: @unchecked Sendable {
             throw HTTPFailure(status: 401, message: "无法验证 Codex 引擎的本机连接。")
         }
         guard let length = Int(fields["content-length"] ?? ""), (1...48 * 1024 * 1024).contains(length) else {
-            throw HTTPFailure(status: 413, message: "请求大小无效或超出 Gemini 接口限制。")
+            throw HTTPFailure(status: 413, message: "Invalid provider request size.")
         }
         buffer.removeSubrange(..<end.upperBound)
         while buffer.count < length { buffer.append(try await receive(from: connection)) }
@@ -260,7 +309,7 @@ final class GeminiTransport: @unchecked Sendable {
 
     private func sendError(_ message: String, status: Int, to connection: NWConnection) async throws {
         let body = try JSONSerialization.data(withJSONObject: [
-            "error": ["message": safe(message), "type": "gemini_error"]
+            "error": ["message": safe(message), "type": "provider_error"]
         ])
         let http = (400...599).contains(status) ? status : 502
         var data = Data(

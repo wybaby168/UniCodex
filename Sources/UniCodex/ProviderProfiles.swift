@@ -3,6 +3,8 @@ import Observation
 
 enum ProviderKind: String, Codable, CaseIterable, Identifiable {
     case openAI, deepSeek, kimiCode, gemini, compatible
+    case anthropic, xai, mistral, groq, cohere, together, fireworks, cerebras, perplexity, nvidia
+    case qwen, zai, moonshot, minimax, siliconFlow, openRouter, volcengine, huggingFace, baidu, hunyuan, stepfun
 
     var id: Self { self }
     var title: String {
@@ -12,6 +14,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .kimiCode: "Kimi Code"
         case .gemini: "Google Gemini"
         case .compatible: UIStrings.current.text("provider.compatible")
+        default: preset!.title
         }
     }
 
@@ -20,7 +23,8 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .deepSeek: "deepseek-default"
         case .kimiCode: "kimi-default"
         case .gemini: "gemini-default"
-        case .openAI, .compatible: nil
+        case .openRouter: "openrouter-default"
+        default: nil
         }
     }
 
@@ -59,11 +63,12 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
                     "gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite", defaultEffort: "minimal",
                     efforts: ["minimal", "low", "medium", "high"]),
             ]
+        default: [preset!.model]
         }
     }
 }
 
-struct ProviderModel {
+struct ProviderModel: Codable, Hashable {
     let id: String
     let name: String
     let context: Int
@@ -79,7 +84,9 @@ struct ProviderModel {
     }
 
     var choice: ModelChoice {
-        ModelChoice(id: id, name: name, defaultEffort: efforts.isEmpty ? nil : defaultEffort, efforts: efforts)
+        ModelChoice(
+            id: id, name: name, defaultEffort: efforts.isEmpty ? nil : defaultEffort, efforts: efforts,
+            supportsImages: image)
     }
 
     func engineMetadata(order: Int, kind: ProviderKind) -> RPCObject {
@@ -120,8 +127,11 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
     var name: String
     let kind: ProviderKind
     var region: Region = .china
+    var hostedService: HostedAPI?
     var customURL = ""
     var customModels: [String] = []
+    var customWireAPI: ProviderWireAPI?
+    var discoveredModels: [ProviderModel]?
     var defaultModel: String
     var keyVersion: UUID?
     var verifiedModelIDs: [String]?
@@ -145,17 +155,30 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
         case .kimiCode: region == .china ? "https://api.kimi.com/coding/v1" : "https://api.kimi.ai/coding/v1"
         case .gemini: GeminiAPI.baseURL.absoluteString
         case .compatible: customURL
+        default: region == .global ? (kind.preset!.globalEndpoint ?? kind.preset!.endpoint) : kind.preset!.endpoint
         }
     }
 
     var definitions: [ProviderModel] {
-        if kind == .compatible {
-            return customModels.map { ProviderModel(id: $0, name: $0, context: 32_768, efforts: []) }
-        }
         if kind == .gemini, let verifiedModelIDs {
             return kind.builtInModels.filter { verifiedModelIDs.contains($0.id) }
         }
-        return kind.builtInModels
+        // OpenRouter's automatic free route stays available even when individual free models rotate.
+        let available = discoveredModels ?? kind.builtInModels
+        var result = kind == .openRouter ? kind.builtInModels + available : available
+        if kind.allowsCustomModels {
+            result += customModels.map { .init(id: $0, name: $0, context: 32_768, efforts: []) }
+        }
+        var seen = Set<String>()
+        return result.filter {
+            ProviderCatalog.validID($0.id) && seen.insert($0.id).inserted
+                && (kind != .openRouter || ProviderCatalog.isFreeRoute($0.id))
+        }
+    }
+
+    var usesChatCompletions: Bool {
+        kind == .compatible
+            ? customWireAPI == .chatCompletions : (kind.preset != nil && kind != .perplexity && kind != .anthropic)
     }
 
     var catalog: [ModelChoice] { definitions.map(\.choice) }
@@ -174,11 +197,15 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
             else {
                 throw WorkbenchError(UIStrings.current.text("error.profile_endpoint"))
             }
+            if let hostedService, !hostedService.accepts(parts) {
+                throw WorkbenchError(UIStrings.current.text("provider.hosted_domain", hostedService.title))
+            }
+        }
+        if kind.allowsCustomModels {
             var seen = Set<String>()
             value.customModels = customModels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && seen.insert($0).inserted }
-            guard !value.customModels.isEmpty, value.customModels.count <= 50,
-                value.customModels.allSatisfy({ $0.utf8.count <= 150 && !$0.contains(where: \.isWhitespace) })
+            guard value.customModels.count <= 50, value.customModels.allSatisfy(ProviderCatalog.validID)
             else {
                 throw WorkbenchError(UIStrings.current.text("error.profile_models"))
             }
@@ -193,7 +220,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
     }
 }
 
-struct ModelRoute: Codable, Equatable {
+struct ModelRoute: Codable, Hashable {
     let profileID: String
     let modelID: String
 }
@@ -202,6 +229,8 @@ struct ConversationSegment: Codable, Equatable {
     let threadID: String
     let route: ModelRoute
     var keyVersion: UUID? = nil
+    // nil denotes a pre-attachment segment that has not yet been measured.
+    var largestImageInputBytes: Int? = nil
 }
 
 struct ConversationRoutes: Codable {

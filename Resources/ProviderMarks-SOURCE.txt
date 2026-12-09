@@ -13,3 +13,53 @@ Usage guidance: https://www.kimi.com/zh-cn/policies/logo-usage-terms
 
 Gemini: monochrome variants of the original sparkle contour published by Google AI Studio.
 Artwork: https://www.gstatic.com/images/branding/productlogos/gemini_2026/v1/192px.svg
+
+Additional provider marks use monochrome brand geometry from Simple Icons 16.39.0 (CC0-1.0) or @lobehub/icons-static-svg 1.107.0 (MIT). Paths are preserved for small toolbar sizes and light/dark appearances. Upstream sources:
+Anthropic: https://www.anthropic.com (Simple Icons, anthropic)
+XAI: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (xai.svg)
+Mistral: https://chat.mistral.ai (Simple Icons, mistralai)
+Groq: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (groq.svg)
+Cohere: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (cohere.svg)
+Together: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (together.svg)
+Fireworks: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (fireworks.svg)
+Cerebras: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (cerebras.svg)
+Perplexity: https://www.perplexity.ai (Simple Icons, perplexity)
+Nvidia: https://www.nvidia.com/en-us (Simple Icons, nvidia)
+Qwen: https://qwen.ai (Simple Icons, qwen)
+ZAI: https://z-cdn.chatglm.cn/z-ai/static/logo.svg (Simple Icons, zdotai)
+Moonshot: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (moonshot.svg)
+MiniMax: https://github.com/MiniMax-AI/MiniMax-01/blob/57cf223b177e99636c7711a0f179e9fdc9c38e8a/figures/minimax.svg (Simple Icons, minimax)
+SiliconFlow: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (siliconcloud.svg)
+OpenRouter: https://openrouter.ai (Simple Icons, openrouter)
+Volcengine: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (volcengine.svg)
+HuggingFace: https://huggingface.co/brand (Simple Icons, huggingface)
+Azure: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (azure.svg)
+Bedrock: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (bedrock.svg)
+Vertex: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (vertexai.svg)
+
+Baidu: https://www.baidu.com (Simple Icons, baidu)
+Hunyuan: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (hunyuan.svg)
+StepFun: https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg (stepfun.svg)
+Cloudflare: https://www.cloudflare.com/developer-platform/products/ (Simple Icons, cloudflareworkers)
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

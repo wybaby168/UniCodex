@@ -4,6 +4,7 @@ import Foundation
 struct TranscriptRecord: Sendable {
     let id: String
     let kind: TranscriptEntry.Kind
+    let isStreaming: Bool
     let activity: Activity?
     var location: TranscriptSpool.Location?
 
@@ -16,11 +17,12 @@ struct TranscriptRecord: Sendable {
     init(_ entry: TranscriptEntry, location: TranscriptSpool.Location? = nil) {
         id = entry.id
         kind = entry.kind
+        isStreaming = entry.isStreaming
         activity =
             entry.kind == .activity
             ? .init(
                 title: entry.text, state: entry.activityState,
-                logLines: entry.detail.isEmpty ? 0 : min(11, entry.detail.lazy.filter(\.isNewline).prefix(10).count + 1)
+                logLines: LogLayout.visibleLines(in: entry.detail)
             ) : nil
         self.location = location
     }

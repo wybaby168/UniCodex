@@ -26,8 +26,12 @@ struct ModelChoice: Identifiable {
     let defaultEffort: String?
     let reasoningChoices: [ReasoningChoice]
     let isDefault: Bool
+    let supportsImages: Bool
 
-    init(id: String, name: String, defaultEffort: String?, efforts: [String], isDefault: Bool = false) {
+    init(
+        id: String, name: String, defaultEffort: String?, efforts: [String], isDefault: Bool = false,
+        supportsImages: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.defaultEffort = defaultEffort
@@ -35,13 +39,15 @@ struct ModelChoice: Identifiable {
         let available = efforts.filter { !$0.isEmpty && seen.insert($0).inserted }
         reasoningChoices = available.map(ReasoningChoice.init(id:))
         self.isDefault = isDefault
+        self.supportsImages = supportsImages
     }
 
     init?(_ data: RPCObject) {
         guard data["hidden"] as? Bool != true,
             let id = data["model"] as? String, !id.isEmpty
         else { return nil }
-        if let modalities = data["inputModalities"] as? [String], !modalities.contains("text") {
+        let modalities = data["inputModalities"] as? [String]
+        if let modalities, !modalities.contains("text") {
             return nil
         }
         let efforts = (data["supportedReasoningEfforts"] as? [RPCObject] ?? [])
@@ -49,7 +55,7 @@ struct ModelChoice: Identifiable {
         self.init(
             id: id, name: data["displayName"] as? String ?? id,
             defaultEffort: data["defaultReasoningEffort"] as? String, efforts: efforts,
-            isDefault: data["isDefault"] as? Bool ?? false)
+            isDefault: data["isDefault"] as? Bool ?? false, supportsImages: modalities?.contains("image") == true)
     }
 
     func reasoning(preferred: String?) -> ReasoningChoice? {
@@ -102,6 +108,7 @@ final class Workbench {
     private static let reasoningPreference = "selectedReasoningByModel"
     private static let threadPreference = "lastWorkbenchThread"
     private static let permissionPreference = "workbenchThreadPermissions"
+    private static let goalPreference = "workbenchGoalThreads"
     private static let collaborationPreference = "workbenchCollaborationModes"
 
     init(
@@ -133,6 +140,9 @@ final class Workbench {
 
     var numberRunning: Int { sessions.count(where: \.isActive) }
     var hasRunningWork: Bool { sessions.contains(where: \.isActive) }
+    var hasQueuedMessages: Bool {
+        sessions.contains { !$0.queuedMessages.isEmpty } || archivedSessions.contains { !$0.queuedMessages.isEmpty }
+    }
 
     func folderName(for session: WorkbenchSession) -> String {
         session.folder.standardizedFileURL == paths.workspace.standardizedFileURL
@@ -141,6 +151,18 @@ final class Workbench {
     func profile(for session: WorkbenchSession) -> ProviderProfile {
         providers.profile(session.profileID) ?? .original
     }
+    func refreshCatalog(for profile: ProviderProfile, key: String) async throws -> [ProviderModel] {
+        let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !entered.isEmpty { return try await ProviderCatalog.models(for: profile, key: entered) }
+        guard let saved = providers.profile(profile.id), providers.configured(saved) else {
+            throw WorkbenchError(UIStrings.current.text("error.key_required", profile.name))
+        }
+        guard saved.endpoint == profile.endpoint else {
+            throw WorkbenchError(UIStrings.current.text("error.profile_endpoint_key"))
+        }
+        return try await ProviderCatalog.models(for: profile, key: providers.secret(for: saved, using: paths))
+    }
+
     func models(for profile: ProviderProfile) -> [ModelChoice] {
         if profile.isOriginal { return models }
         return profile.kind == .openAI ? (openAICatalog.isEmpty ? models : openAICatalog) : profile.catalog
@@ -158,10 +180,27 @@ final class Workbench {
         model(for: session)?.reasoning(preferred: session.reasoningByModel[reasoningKey(session.route)])
     }
     func canSend(in session: WorkbenchSession) -> Bool {
-        canStartTurn(in: session) && !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        canStartNewTask(in: session) && hasSendableDraft(in: session)
     }
+
+    private func hasSendableDraft(in session: WorkbenchSession) -> Bool {
+        session.attachmentImportsPending == 0
+            && (!session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.attachments.isEmpty)
+            && supports(session.attachments, in: session)
+    }
+
+    private func supports(_ attachments: [ContextAttachment], in session: WorkbenchSession) -> Bool {
+        !attachments.contains { $0.kind == .image } || model(for: session)?.supportsImages == true
+    }
+
+    private func canStartNewTask(in session: WorkbenchSession) -> Bool {
+        canStartTurn(in: session)
+            && !(collaborationMode(for: session) == .goal && session.goal.map { $0.status != .complete } == true)
+    }
+
     private func canStartTurn(in session: WorkbenchSession) -> Bool {
         connection == .ready && session.loadState == .ready && !session.isActive && !session.isManaging
+            && !session.changingGoal
             && !session.isArchived && providers.configured(profile(for: session)) && model(for: session) != nil
             && permissionModes.contains(session.permissionMode)
     }
@@ -176,7 +215,8 @@ final class Workbench {
         recordCollaborationMode(for: session)
     }
     func canImplementPlan(in session: WorkbenchSession) -> Bool {
-        canStartTurn(in: session) && collaborationMode(for: session).isPlan
+        canStartTurn(in: session) && session.attachments.isEmpty && session.attachmentImportsPending == 0
+            && collaborationMode(for: session).isPlan
             && collaborationModes.contains { $0.id == CollaborationMode.standard.id }
             && (session.finalStatus == nil || session.finalStatus == .completed)
             && session.proposedPlan != nil
@@ -188,6 +228,7 @@ final class Workbench {
         send(in: session)
     }
     func canStop(in session: WorkbenchSession) -> Bool {
+        if session.isRunningGoal && session.awaitingGoalContinuation { return !session.changingGoal }
         guard session.runningConnection?.isOpen == true, case .running = session.runState else { return false }
         return true
     }
@@ -235,9 +276,68 @@ final class Workbench {
     }
 
     func selectPermissionMode(_ mode: SessionPermissionMode, in session: WorkbenchSession) {
-        guard connection == .ready, !session.isActive, permissionModes.contains(mode) else { return }
+        guard connection == .ready, !session.isArchived, !session.isManaging, !session.isLoading,
+            permissionModes.contains(mode)
+        else { return }
+        session.permissionSyncFailed = false
         session.permissionMode = mode
         recordPermissionMode(for: session)
+        updateRunningPermissions(in: session)
+    }
+
+    private func updateRunningPermissions(in session: WorkbenchSession) {
+        guard session.isActive, let server = session.runningConnection, let thread = session.runningThreadID,
+            session.runState.turnID != nil, session.permissionUpdateID == nil,
+            let applied = session.enginePermissionMode, applied != session.permissionMode
+        else { return }
+        let mode = session.permissionMode
+        let updateID = UUID()
+        session.permissionUpdateID = updateID
+        Task {
+            do {
+                _ = try await server.request(
+                    "thread/settings/update",
+                    [
+                        "threadId": thread, "approvalPolicy": mode.approvalPolicy,
+                        "sandboxPolicy": mode.sandboxPolicy, "approvalsReviewer": "user",
+                    ])
+            } catch {
+                guard session.permissionUpdateID == updateID else { return }
+                session.permissionUpdateID = nil
+                session.error = server.safeMessage(error.localizedDescription)
+                if session.permissionMode == mode {
+                    session.permissionSyncFailed = mode != .alwaysApprove
+                    if mode == .alwaysApprove {
+                        session.permissionMode = applied
+                        recordPermissionMode(for: session)
+                    }
+                } else {
+                    updateRunningPermissions(in: session)
+                }
+                return
+            }
+            guard session.permissionUpdateID == updateID else { return }
+            session.permissionUpdateID = nil
+            session.enginePermissionMode = mode
+            session.permissionSyncFailed = false
+            if session.permissionMode != mode {
+                updateRunningPermissions(in: session)
+            } else {
+                for approval in session.approvals {
+                    resolveAutomaticallyIfAllowed(approval, in: session)
+                }
+            }
+        }
+    }
+
+    private func resolveAutomaticallyIfAllowed(_ approval: Approval, in session: WorkbenchSession) {
+        guard session.permissionMode == .alwaysApprove, session.enginePermissionMode == .alwaysApprove,
+            session.permissionUpdateID == nil, permissionModes.contains(.alwaysApprove),
+            session.runningPermissionMode != .alwaysApprove, approval.canAutomaticallyAcceptOnce
+        else { return }
+        // A single affirmative answer honors the wire request's offered decisions and scope.
+        // Re-evaluating each request makes switching back to manual effective immediately.
+        resolve(approval, in: session, choosing: .once)
     }
 
     @discardableResult
@@ -303,13 +403,16 @@ final class Workbench {
                 providers.noteOriginalKey(available: originalKey != nil)
                 connectionStatus = "connection.catalog"
                 async let requirements = try? server.request("configRequirements/read", timeout: 5)
+                async let goals = Self.offersGoals(server)
                 async let modes = try? server.request("collaborationMode/list", timeout: 5)
                 await loadModels(server, key: originalKey)
                 let configuredRequirements = (await requirements)?["requirements"] as? RPCObject ?? [:]
                 let supportedModes = CollaborationMode.advertised(in: await modes)
+                let hasGoals = await goals
                 guard rpc === server else { return }
                 permissionModes = SessionPermissionMode.allCases.filter { $0.allowed(by: configuredRequirements) }
-                collaborationModes = supportedModes
+                collaborationModes =
+                    hasGoals ? ((supportedModes.isEmpty ? [.standard] : supportedModes) + [.goal]) : supportedModes
                 connectionStatus = ""
                 connection = .ready
                 await loadConversations()
@@ -336,6 +439,19 @@ final class Workbench {
         }
     }
 
+    private static func offersGoals(_ engine: CodexConnection) async -> Bool {
+        var params: RPCObject = ["limit": 100]
+        var seen = Set<String>()
+        while let page = try? await engine.request("experimentalFeature/list", params, timeout: 5) {
+            if let feature = (page["data"] as? [RPCObject])?.first(where: { $0["name"] as? String == "goals" }) {
+                return feature["enabled"] as? Bool == true
+            }
+            guard let cursor = page["nextCursor"] as? String, seen.insert(cursor).inserted else { break }
+            params["cursor"] = cursor
+        }
+        return false
+    }
+
     func close() {
         agentTasks.markInterrupted()
         let server = rpc
@@ -354,17 +470,48 @@ final class Workbench {
         session.loadState = .loading
         session.error = nil
         let previous = segments(for: session)
+        let shouldReadInterruption = session.finalStatus == nil
         Task {
             do {
+                async let wasInterrupted =
+                    shouldReadInterruption ? Self.latestTurnWasInterrupted(in: previous, using: manager) : false
                 var archive = TranscriptArchiveBuilder()
+                var measured: [String: Int] = [:]
                 for segment in previous {
-                    try await TranscriptHistoryReader.read(
+                    measured[segment.threadID] = try await TranscriptHistoryReader.read(
                         manager, threadID: segment.threadID,
-                        namespace: root == segment.threadID ? nil : segment.threadID, into: &archive)
+                        namespace: root == segment.threadID ? nil : segment.threadID,
+                        largestImageInputBytes: segment.largestImageInputBytes, codexHome: paths.codexHome,
+                        into: &archive)
                 }
                 let history = await archive.finish(in: session.folder)
+                if collaborationModes.contains(.goal),
+                    let goalThread = defaults.dictionary(forKey: Self.goalPreference)?[root] as? String
+                        ?? previous.last?.threadID,
+                    let response = try? await manager.request("thread/goal/get", ["threadId": goalThread])
+                {
+                    session.goal = ThreadGoal.read(response)
+                }
+                let interrupted = await wasInterrupted
                 guard self.rpc === manager else { return }
+                if session.threadID == root && contains(session) {
+                    let current = segments(for: session)
+                    var updated = current
+                    for index in updated.indices {
+                        guard let peak = measured[updated[index].threadID] else { continue }
+                        updated[index].largestImageInputBytes = max(updated[index].largestImageInputBytes ?? 0, peak)
+                    }
+                    if updated != current {
+                        try? providers.record(.init(segments: updated, selection: session.route), for: root)
+                    }
+                }
                 session.loadTranscript(history)
+                if interrupted, !session.isActive, session.finalStatus == nil {
+                    session.finalStatus = .stopped
+                    if session.collaborationModeID != CollaborationMode.goal.id {
+                        session.interruptedModeID = session.collaborationModeID
+                    }
+                }
                 session.loadState = .ready
                 providerConfigurationChanged()
                 releaseUnusedTranscripts()
@@ -375,6 +522,21 @@ final class Workbench {
                 session.error = redact(error.localizedDescription)
             }
         }
+    }
+
+    private static func latestTurnWasInterrupted(in segments: [ConversationSegment], using engine: CodexConnection)
+        async -> Bool
+    {
+        for segment in segments.reversed() {
+            let fields: RPCObject = [
+                "threadId": segment.threadID, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
+            ]
+            guard let response = try? await engine.request("thread/turns/list", fields, timeout: 5),
+                let turns = response["data"] as? [RPCObject]
+            else { return false }
+            if let last = turns.first { return last["status"] as? String == "interrupted" }
+        }
+        return false
     }
 
     private func releaseUnusedTranscripts() {
@@ -517,6 +679,7 @@ final class Workbench {
 
     private func applyDeletion(_ threadID: String) {
         deletedThreadIDs.insert(threadID)
+        recordGoalThread(nil, for: threadID)
         if permissionPreferences.removeValue(forKey: threadID) != nil {
             defaults.set(permissionPreferences, forKey: Self.permissionPreference)
         }
@@ -548,58 +711,210 @@ final class Workbench {
     }
 
     func send(in session: WorkbenchSession) {
-        guard canSend(in: session), let model = model(for: session) else { return }
+        guard canSend(in: session) else { return }
+        submit(session.draft.trimmingCharacters(in: .whitespacesAndNewlines), in: session)
+    }
+
+    func canQueueMessage(in session: WorkbenchSession) -> Bool {
+        guard !session.isArchived, !session.isManaging, !session.changingGoal else { return false }
+        switch session.runState {
+        case .starting, .running: return hasSendableDraft(in: session)
+        case .idle, .stopping: return false
+        }
+    }
+
+    func submitComposer(in session: WorkbenchSession) {
+        guard session.isActive else {
+            send(in: session)
+            return
+        }
+        guard canQueueMessage(in: session) else { return }
+        if session.queuedMessages.isEmpty { session.queuePaused = false }
+        session.queuedMessages.append(
+            .init(text: session.draft.trimmingCharacters(in: .whitespacesAndNewlines), attachments: session.attachments)
+        )
+        session.draft = ""
+        session.attachments = []
+    }
+
+    func removeQueuedMessage(_ id: UUID, in session: WorkbenchSession) {
+        guard id != session.submittingQueuedMessageID else { return }
+        session.queuedMessages.removeAll { $0.id == id }
+    }
+
+    func canSendQueuedMessage(in session: WorkbenchSession) -> Bool {
+        guard let next = session.queuedMessages.first else { return false }
+        return canStartNewTask(in: session) && supports(next.attachments, in: session)
+    }
+
+    func sendQueuedMessage(in session: WorkbenchSession) {
+        guard canSendQueuedMessage(in: session), let next = session.queuedMessages.first else { return }
+        submit(next.text, in: session, source: .queued(next))
+        session.queuePaused = !session.isActive
+    }
+
+    private func continuationMode(for session: WorkbenchSession) -> CollaborationMode? {
+        guard let id = session.interruptedModeID else { return nil }
+        return id == CollaborationMode.standard.id
+            ? .standard : collaborationModes.first { $0.id == id && $0 != .goal }
+    }
+
+    func canContinueTurn(in session: WorkbenchSession) -> Bool {
+        canStartTurn(in: session) && session.threadID != nil && continuationMode(for: session) != nil
+    }
+
+    func continueTurn(in session: WorkbenchSession) {
+        guard canContinueTurn(in: session), let mode = continuationMode(for: session) else { return }
+        submit(UIStrings.current.text("session.continue_prompt"), in: session, source: .continuation(mode))
+    }
+
+    func canResumeGoal(in session: WorkbenchSession) -> Bool {
+        guard canStartTurn(in: session), let goal = session.goal, goal.status != .complete,
+            collaborationModes.contains(.goal)
+        else { return false }
+        return goal.tokenBudget.map { goal.tokensUsed < $0 } ?? true
+    }
+
+    func resumeGoal(in session: WorkbenchSession) {
+        guard canResumeGoal(in: session), let goal = session.goal,
+            let mode = collaborationModes.first(where: { $0 == .goal })
+        else { return }
+        selectCollaborationMode(mode.id, in: session)
+        submit(goal.objective, in: session, source: .goalResume)
+    }
+
+    private enum SubmissionSource: Equatable {
+        case draft
+        case continuation(CollaborationMode)
+        case goalResume
+        case queued(QueuedMessage)
+    }
+
+    private func submit(_ input: String, in session: WorkbenchSession, source: SubmissionSource = .draft) {
+        guard let model = model(for: session) else { return }
         let profile = profile(for: session)
         let route = session.route
         let effort = reasoning(for: session)?.id ?? model.defaultEffort
         let permissions = session.permissionMode
-        let collaboration = collaborationMode(for: session)
+        let collaboration: CollaborationMode
+        if case .continuation(let mode) = source {
+            collaboration = mode
+        } else {
+            collaboration = collaborationMode(for: session)
+        }
         let nativeCollaboration = collaborationModes.contains(where: { $0.id == collaboration.id })
-        let input = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let goalRun = collaboration == .goal
+        let oldGoal = session.goal
+        let interruptedStatus = session.interruptedModeID == nil ? nil : session.finalStatus
+        let goalBudget = source == .goalResume ? oldGoal?.tokenBudget : session.goalTokenBudget
         let workspace = session.folder.resolvingSymlinksInPath()
         guard Self.isDirectory(workspace) else {
             session.error = UIStrings.current.text("error.project_missing")
             return
         }
         let clientID = UUID().uuidString
-        session.draft = ""
+        let attachments: [ContextAttachment]
+        if case .queued(let message) = source {
+            attachments = message.attachments
+            session.submittingQueuedMessageID = message.id
+        } else {
+            attachments = source == .draft ? session.attachments : []
+        }
+        if case .continuation = source {
+            session.queuePaused = false
+        } else if source == .goalResume {
+            session.queuePaused = false
+        }
+        let summary =
+            attachments.isEmpty ? input : ComposerAttachmentInput.summary(prompt: input, attachments: attachments)
+        if source == .draft {
+            session.submittedDraft = (session.draft, attachments)
+            session.draft = ""
+            session.attachments = []
+        }
         session.error = nil
         session.runState = .starting
+        session.runningPermissionMode = permissions
+        session.enginePermissionMode = permissions
         session.submissionID = clientID
         session.runningRoute = route
         session.runningCollaborationModeID = collaboration.id
-        session.optimisticID = clientID
+        session.optimisticID = goalRun ? nil : clientID
         session.finalStatus = nil
         if session.entries.isEmpty && session.pendingDraftName == nil {
-            session.title = ThreadSummary.shortTitle(input)
+            session.title = ThreadSummary.shortTitle(summary)
         }
-        session.upsert(.init(id: clientID, kind: .user, text: input))
+        if !goalRun { session.upsert(.init(id: clientID, kind: .user, text: summary)) }
         moveToTop(session)
 
         Task {
             do {
+                let prepared: ComposerAttachmentInput?
+                if attachments.isEmpty {
+                    prepared = nil
+                } else {
+                    prepared = try await Task.detached(priority: .userInitiated) {
+                        try ComposerAttachmentInput.prepare(
+                            prompt: input, attachments: attachments, supportsImages: model.supportsImages)
+                    }.value
+                    guard session.submissionID == clientID else { return }
+                    if !goalRun, let prepared {
+                        var user = TranscriptEntry(id: clientID, kind: .user, text: summary)
+                        user.attachmentContext = .init(content: prepared.items, summary: summary)
+                        session.upsert(user)
+                    }
+                }
+                if oldGoal?.status == .active {
+                    // A restored thread can still have an active goal. Apply this submission’s settings before it resumes.
+                    try await mutateGoal(in: session, status: .paused)
+                }
                 let engine = try await runtime(for: profile, modelID: model.id, authorized: true)
                 guard session.submissionID == clientID else { return }
                 session.runningConnection = engine
                 let threadID = try await threadID(
                     for: session, workspace: workspace, route: route, profile: profile,
-                    mode: permissions, using: engine, optimistic: clientID)
+                    mode: permissions, using: engine, optimistic: clientID,
+                    newImageBytes: prepared?.imageInputBytes ?? 0)
                 guard session.submissionID == clientID else { return }
                 session.runningThreadID = threadID
                 updateAgentTask(for: session)
                 var request: RPCObject = [
-                    "threadId": threadID, "clientUserMessageId": clientID, "model": model.id,
+                    "threadId": threadID, "model": model.id,
                     "approvalPolicy": permissions.approvalPolicy, "sandboxPolicy": permissions.sandboxPolicy,
                     "approvalsReviewer": "user",
-                    "input": [["type": "text", "text": input, "text_elements": [RPCObject]()]],
                 ]
                 if profile.kind == .openAI || profile.kind == .kimiCode || profile.kind == .gemini {
                     request["summary"] = "auto"
                 }
                 if let effort { request["effort"] = effort }
                 if nativeCollaboration {
-                    request["collaborationMode"] = collaboration.settings(model: model.id, effort: effort)
+                    let mask = goalRun ? CollaborationMode.standard : collaboration
+                    request["collaborationMode"] = mask.settings(model: model.id, effort: effort)
                 }
+                if goalRun {
+                    _ = try await engine.request("thread/settings/update", request)
+                    if let prepared {
+                        let message: RPCObject = [
+                            "type": "message", "role": "user", "content": prepared.responseContent,
+                        ]
+                        _ = try await engine.request("thread/inject_items", ["threadId": threadID, "items": [message]])
+                    }
+                    let goal = try await activateGoal(
+                        in: threadID, objective: summary, budget: goalBudget,
+                        previous: source == .goalResume ? oldGoal : nil,
+                        using: engine)
+                    guard session.submissionID == clientID else { return }
+                    if session.goal == oldGoal || session.goal?.threadId != threadID { session.goal = goal }
+                    if let root = session.threadID { recordGoalThread(threadID, for: root) }
+                    session.goalTokenBudget = nil
+                    session.confirmSubmittedInput()
+                    session.interruptedModeID = nil
+                    session.agentTurnAcknowledged = true
+                    updateAgentTask(for: session)
+                    return
+                }
+                request["clientUserMessageId"] = clientID
+                request["input"] = prepared?.items ?? [["type": "text", "text": input, "text_elements": [RPCObject]()]]
                 let response = try await engine.request("turn/start", request, timeout: 60)
                 guard session.submissionID == clientID else { return }
                 if session.runState == .starting {
@@ -607,14 +922,28 @@ final class Workbench {
                         throw WorkbenchError("Codex 引擎没有返回任务编号。")
                     }
                     session.runState = .running(id)
+                    updateRunningPermissions(in: session)
                 }
                 session.agentTurnAcknowledged = true
+                session.confirmSubmittedInput()
+                session.interruptedModeID = nil
                 updateAgentTask(for: session)
             } catch {
                 guard session.submissionID == clientID else { return }
-                session.error = redact(error.localizedDescription)
+                if goalRun, let rpcError = error as? EngineRequestError,
+                    rpcError.isUnknownMethod("thread/goal/set") || rpcError.isUnknownMethod("thread/settings/update")
+                {
+                    collaborationModes.removeAll { $0 == .goal }
+                    session.collaborationModeID = CollaborationMode.standard.id
+                    recordCollaborationMode(for: session)
+                    session.error = UIStrings.current.text(
+                        "mode.unavailable", CollaborationMode.goal.title(using: .current))
+                } else {
+                    session.error = redact(error.localizedDescription)
+                }
                 if session.runState == .starting {
                     session.removeUnacknowledgedInput()
+                    if let interruptedStatus { session.finalStatus = interruptedStatus }
                     finishRun(in: session)
                 } else if session.runState.turnID != nil {
                     session.agentTurnAcknowledged = true
@@ -624,11 +953,129 @@ final class Workbench {
         }
     }
 
+    private func activateGoal(
+        in threadID: String, objective: String, budget: Int?, previous: ThreadGoal?, using engine: CodexConnection
+    ) async throws -> ThreadGoal {
+        var fields: RPCObject = ["threadId": threadID, "status": "active", "origin": "user"]
+        if previous?.threadId != threadID {
+            fields["objective"] = objective
+            if let budget {
+                let remaining = budget - (previous?.tokensUsed ?? 0)
+                guard remaining > 0 else { throw WorkbenchError(UIStrings.current.text("goal.budget_exhausted")) }
+                fields["tokenBudget"] = remaining
+            } else {
+                fields["tokenBudget"] = NSNull()
+            }
+        }
+        // Activating the goal schedules its first native turn.
+        let result = try await engine.request("thread/goal/set", fields)
+        guard let goal = ThreadGoal.read(result) else {
+            throw WorkbenchError(UIStrings.current.text("goal.unavailable"))
+        }
+        return goal
+    }
+
+    private func recordGoalThread(_ threadID: String?, for root: String) {
+        var mapping = defaults.dictionary(forKey: Self.goalPreference) as? [String: String] ?? [:]
+        guard mapping[root] != threadID else { return }
+        mapping[root] = threadID
+        defaults.set(mapping, forKey: Self.goalPreference)
+    }
+
+    private func mutateGoal(in session: WorkbenchSession, status: ThreadGoal.Status?) async throws {
+        guard let goal = session.goal, let root = session.threadID else { return }
+        guard let engine = threadOwners[goal.threadId] ?? rpc else {
+            throw WorkbenchError(UIStrings.current.text("error.engine_offline"))
+        }
+        var fields: RPCObject = ["threadId": goal.threadId, "origin": "user"]
+        if let status {
+            fields["status"] = status.rawValue
+            let result = try await engine.request("thread/goal/set", fields)
+            session.goal = ThreadGoal.read(result)
+        } else {
+            _ = try await engine.request("thread/goal/clear", fields)
+            session.goal = nil
+            recordGoalThread(nil, for: root)
+        }
+    }
+
+    func setGoalBudget(_ budget: Int?, in session: WorkbenchSession) async throws {
+        guard !session.isArchived, !session.isActive, !session.changingGoal, !session.isManaging else {
+            throw WorkbenchError(UIStrings.current.text("error.chat_busy"))
+        }
+        let goal = session.goal.flatMap { $0.status == .complete ? nil : $0 }
+        if let budget, budget <= (goal?.tokensUsed ?? 0) {
+            throw WorkbenchError(UIStrings.current.text("goal.budget_range"))
+        }
+        guard let goal else {
+            session.goalTokenBudget = budget
+            return
+        }
+        guard let engine = threadOwners[goal.threadId] ?? rpc else {
+            throw WorkbenchError(UIStrings.current.text("error.engine_offline"))
+        }
+        session.changingGoal = true
+        defer { session.changingGoal = false }
+        let result = try await engine.request(
+            "thread/goal/set",
+            [
+                "threadId": goal.threadId, "origin": "user", "status": "paused",
+                "tokenBudget": budget.map { $0 as Any } ?? NSNull(),
+            ])
+        guard let updated = ThreadGoal.read(result) else {
+            throw WorkbenchError(UIStrings.current.text("goal.unavailable"))
+        }
+        session.goal = updated
+    }
+
+    func pauseGoal(in session: WorkbenchSession) {
+        guard session.goal?.status == .active, !session.changingGoal else { return }
+        if !session.queuedMessages.isEmpty { session.queuePaused = true }
+        session.changingGoal = true
+        updateAgentTask(for: session)
+        Task {
+            defer {
+                session.changingGoal = false
+                updateAgentTask(for: session)
+            }
+            do {
+                try await mutateGoal(in: session, status: .paused)
+                if session.isRunningGoal {
+                    if session.runState.turnID != nil {
+                        interruptTurn(in: session)
+                    } else if session.awaitingGoalContinuation {
+                        finishRun(in: session)
+                    }
+                }
+            } catch { session.error = redact(error.localizedDescription) }
+        }
+    }
+
+    func clearGoal(in session: WorkbenchSession) {
+        guard !session.isActive, !session.changingGoal, session.goal != nil else { return }
+        session.changingGoal = true
+        Task {
+            defer { session.changingGoal = false }
+            do { try await mutateGoal(in: session, status: nil) } catch {
+                session.error = redact(error.localizedDescription)
+            }
+        }
+    }
+
     func interrupt(in session: WorkbenchSession) {
+        if session.isRunningGoal && session.goal?.status == .active {
+            pauseGoal(in: session)
+        } else {
+            interruptTurn(in: session)
+        }
+    }
+
+    private func interruptTurn(in session: WorkbenchSession) {
         guard canStop(in: session), let rpc = session.runningConnection, let thread = session.runningThreadID,
             case .running(let turn) = session.runState
         else { return }
         session.runState = .stopping(turn)
+        if !session.queuedMessages.isEmpty { session.queuePaused = true }
         updateAgentTask(for: session)
         Task {
             do { _ = try await rpc.request("turn/interrupt", ["threadId": thread, "turnId": turn]) } catch {
@@ -727,7 +1174,7 @@ final class Workbench {
 
     private func threadID(
         for session: WorkbenchSession, workspace: URL, route: ModelRoute, profile: ProviderProfile,
-        mode: SessionPermissionMode, using engine: CodexConnection, optimistic: String
+        mode: SessionPermissionMode, using engine: CodexConnection, optimistic: String, newImageBytes: Int
     ) async throws -> String {
         let previous = segments(for: session)
         if let segment = previous.last, canReuse(segment, for: route, profile: profile),
@@ -736,6 +1183,11 @@ final class Workbench {
             if !engine.attachedThreads.contains(segment.threadID) {
                 _ = try await resume(segment, using: engine, profile: profile, mode: mode)
             }
+            if let root = session.threadID, let peak = segment.largestImageInputBytes, newImageBytes > peak {
+                var updated = previous
+                updated[updated.count - 1].largestImageInputBytes = newImageBytes
+                try providers.record(.init(segments: updated, selection: session.route), for: root)
+            }
             return segment.threadID
         }
 
@@ -743,8 +1195,10 @@ final class Workbench {
         if !previous.isEmpty {
             let snapshot = session.transcriptSnapshot()
             let window = profile.definitions.first { $0.id == route.modelID }?.context ?? 200_000
+            let vision = models(for: profile).first { $0.id == route.modelID }?.supportsImages == true
             context = await Task.detached(priority: .userInitiated) {
-                PortableConversationContext(snapshot, omitting: optimistic, contextWindow: window)
+                PortableConversationContext(
+                    snapshot, omitting: optimistic, contextWindow: window, supportsImages: vision)
             }.value
         }
         let start = try await engine.request(
@@ -764,7 +1218,10 @@ final class Workbench {
                 _ = try await engine.request("thread/inject_items", ["threadId": thread.id, "items": batch])
             }
             let root = session.threadID ?? thread.id
-            let segment = ConversationSegment(threadID: thread.id, route: route, keyVersion: profile.keyVersion)
+            let importedPeak = context?.messages.map { $0.images.reduce(0) { $0 + $1.utf8.count } }.max() ?? 0
+            let segment = ConversationSegment(
+                threadID: thread.id, route: route, keyVersion: profile.keyVersion,
+                largestImageInputBytes: max(importedPeak, newImageBytes))
             try providers.record(.init(segments: previous + [segment], selection: session.route), for: root)
         } catch {
             _ = try? await engine.request("thread/delete", ["threadId": thread.id], timeout: 5)
@@ -940,6 +1397,9 @@ final class Workbench {
         if rpc === server { markManagerUnavailable(message) }
         threadOwners = threadOwners.filter { $0.value !== server }
         for session in sessions where session.runningConnection === server {
+            if !session.isRunningGoal, session.runState.turnID != nil || session.agentTurnAcknowledged {
+                session.interruptedModeID = session.runningCollaborationModeID
+            }
             session.settleOutput()
             session.removeUnacknowledgedInput()
             session.finalStatus = .disconnected
@@ -948,9 +1408,19 @@ final class Workbench {
         }
     }
 
-    private func finishRun(in session: WorkbenchSession) {
+    private func finishRun(in session: WorkbenchSession, allowQueuedSend: Bool = false) {
+        let advanceQueue =
+            allowQueuedSend && session.finalStatus == .completed && !session.queuePaused
+            && (!session.isRunningGoal || session.goal?.status == .complete)
         session.runState = .idle
+        session.runningPermissionMode = nil
+        session.permissionSyncFailed = false
+        session.enginePermissionMode = nil
+        session.permissionUpdateID = nil
+        session.awaitingGoalContinuation = false
         session.submissionID = nil
+        session.submittedDraft = nil
+        session.submittingQueuedMessageID = nil
         session.optimisticID = nil
         session.runningConnection = nil
         session.runningThreadID = nil
@@ -960,6 +1430,10 @@ final class Workbench {
         updateAgentTask(for: session)
         session.runningCollaborationModeID = nil
         providerConfigurationChanged()
+        if !session.queuedMessages.isEmpty {
+            session.queuePaused = true
+            if advanceQueue { sendQueuedMessage(in: session) }
+        }
     }
 
     private func event(_ method: String, _ params: RPCObject, from server: CodexConnection) {
@@ -969,6 +1443,20 @@ final class Workbench {
             return
         }
         guard let session = byThread[threadID] else { return }
+        if method == "thread/goal/updated" || method == "thread/goal/cleared" {
+            guard
+                session.runningThreadID == threadID || threadID == session.goal?.threadId
+                    || (session.goal == nil && segments(for: session).last?.threadID == threadID)
+            else { return }
+            session.goal = ThreadGoal.read(params)
+            if let root = session.threadID { recordGoalThread(session.goal?.threadId, for: root) }
+            if session.isRunningGoal && session.awaitingGoalContinuation && session.goal?.status != .active {
+                finishRun(in: session, allowQueuedSend: true)
+            } else if session.isRunningGoal {
+                updateAgentTask(for: session)
+            }
+            return
+        }
         if threadID == session.threadID {
             switch method {
             case "thread/name/updated":
@@ -991,29 +1479,47 @@ final class Workbench {
             guard let turn = params["turn"] as? RPCObject, let id = turn["id"] as? String,
                 id != session.lastFinishedTurnID, session.runState == .starting
             else { return }
+            session.confirmSubmittedInput()
+            session.interruptedModeID = nil
+            if session.awaitingGoalContinuation { session.runningPermissionMode = session.enginePermissionMode }
+            session.awaitingGoalContinuation = false
             session.runState = .running(id)
+            updateRunningPermissions(in: session)
             updateAgentTask(for: session)
         case "turn/completed":
             guard let turn = params["turn"] as? RPCObject, let id = turn["id"] as? String,
                 id != session.lastFinishedTurnID,
                 session.runState.turnID == id || session.runState == .starting
             else { return }
+            session.confirmSubmittedInput()
             session.settleOutput()
             session.lastFinishedTurnID = id
             session.hasUnreadResult = selected !== session
+            session.interruptedModeID = nil
             switch turn["status"] as? String {
             case "completed": session.finalStatus = .completed
-            case "interrupted": session.finalStatus = .stopped
+            case "interrupted":
+                session.finalStatus = .stopped
+                if !session.isRunningGoal { session.interruptedModeID = session.runningCollaborationModeID }
             default:
                 session.finalStatus = .failed
                 let info = turn["error"] as? RPCObject
                 session.error = server.safeMessage(
                     info?["message"] as? String ?? UIStrings.current.text("error.turn_failed"))
             }
-            finishRun(in: session)
+            if session.isRunningGoal && session.finalStatus == .completed && session.goal?.status == .active {
+                session.awaitingGoalContinuation = true
+                session.runState = .starting
+                session.clearRequests()
+                updateAgentTask(for: session)
+            } else {
+                finishRun(in: session, allowQueuedSend: true)
+            }
             releaseUnusedTranscripts()
         case "item/started", "item/completed":
-            guard let data = params["item"] as? RPCObject, var item = TranscriptEntry(data) else { return }
+            guard let data = params["item"] as? RPCObject,
+                var item = TranscriptEntry(data, includeEmptyReasoning: true)
+            else { return }
             item.id = session.key(for: item.id, in: threadID)
             if item.kind == .answer || item.kind == .progress || item.kind == .reasoning || item.kind == .plan {
                 item.isStreaming = method == "item/started"
@@ -1055,7 +1561,10 @@ final class Workbench {
                 .detail),
             !approval.options.isEmpty
         {
-            if !session.approvals.contains(where: { $0.id == approval.id }) { session.approvals.append(approval) }
+            if !session.approvals.contains(where: { $0.id == approval.id }) {
+                session.approvals.append(approval)
+                resolveAutomaticallyIfAllowed(approval, in: session)
+            }
         } else {
             server.unsupported(id, method: method)
             return
@@ -1125,6 +1634,9 @@ final class Workbench {
             collaborationID == CollaborationMode.standard.id
                 || collaborationModes.contains(where: { $0.id == collaborationID })
         else { throw WorkbenchError(UIStrings.current.text("mode.unavailable", collaborationID)) }
+        if let budget = input.goalTokenBudget, collaborationID != CollaborationMode.goal.id || budget <= 0 {
+            throw WorkbenchError(UIStrings.current.text("goal.invalid_budget"))
+        }
         guard let permission = [SessionPermissionMode.workspace, .readOnly].first(where: permissionModes.contains)
         else {
             throw WorkbenchError("当前配置没有可供 MCP 派遣的工作区权限。")
@@ -1134,12 +1646,13 @@ final class Workbench {
         session.profileID = profile.id
         session.permissionMode = permission
         session.collaborationModeID = collaborationID
+        session.goalTokenBudget = input.goalTokenBudget
         if let effort = input.effort { session.reasoningByModel[reasoningKey(session.route)] = effort }
         session.draft = prompt
         session.agentTaskID = id
         let record = AgentTaskRecord(
             id: id, instance: agentTasks.instance, fingerprint: fingerprint,
-            provider: profile.id, model: modelID)
+            provider: profile.id, model: modelID, mode: collaborationID)
         try agentTasks.create(record)
         sessions.insert(session, at: 0)
         send(in: session)
@@ -1244,11 +1757,12 @@ final class Workbench {
             interrupt(in: session)
             return
         }
+        let pausing = stopping || (session.isRunningGoal && session.changingGoal)
         let status: AgentTaskStatus
         switch session.runState {
-        case .starting: status = stopping ? .stopping : .starting
+        case .starting: status = pausing ? .stopping : (session.awaitingGoalContinuation ? .running : .starting)
         case .running:
-            if stopping {
+            if pausing {
                 status = .stopping
             } else if !session.inputRequests.isEmpty {
                 status = .waitingInput
@@ -1259,7 +1773,17 @@ final class Workbench {
         case .idle:
             agentStopRequests.remove(id)
             switch session.finalStatus {
-            case .completed: status = .completed
+            case .completed:
+                if session.isRunningGoal {
+                    switch session.goal?.status {
+                    case .complete: status = .completed
+                    case .paused: status = .cancelled
+                    case .blocked, .usageLimited, .budgetLimited: status = .blocked
+                    default: status = .interrupted
+                    }
+                } else {
+                    status = .completed
+                }
             case .stopped: status = .cancelled
             case .disconnected: status = .interrupted
             default: status = .failed
@@ -1270,7 +1794,8 @@ final class Workbench {
         let answer = status.isFinished ? plan ?? session.entries.last(where: { $0.kind == .answer })?.text : nil
         agentTasks.update(
             id, status: status, sessionID: session.threadID,
-            answer: answer.map(redact), error: session.error.map(redact))
+            answer: answer.map(redact), error: session.error.map(redact),
+            goalStatus: session.isRunningGoal ? session.goal?.status.rawValue : nil)
         if status.isFinished { session.agentTaskID = nil }
     }
 
