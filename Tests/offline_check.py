@@ -96,8 +96,10 @@ class Fixture(BaseHTTPRequestHandler):
         if marker == "A" and "OFFLINE_PARALLEL_A" not in latest:
             history = json.dumps(user_messages[:-1], ensure_ascii=False)
             if (history.count("OFFLINE_PARALLEL_A") != 1 or "UNSENT_DRAFT_PROOF" in prompt
-                    or "UNSENT_ATTACHMENT_PROOF" in prompt or "request_user_input" not in tool_names):
+                    or "UNSENT_ATTACHMENT_PROOF" in prompt):
                 self.send_error(400, "Continuation must use the original Plan context and leave the draft unsent")
+                return
+            if self.native_tool_namespace(body, request_number, tools, "request_user_input", "find_resume_question") is None:
                 return
             marker = "RESUME_A"
         if "UNICODEX_CONTEXT_" in prompt:
@@ -135,8 +137,8 @@ class Fixture(BaseHTTPRequestHandler):
             if body["model"] != "gpt-6.2-sol" or body.get("reasoning", {}).get("effort") != "high":
                 self.send_error(400, "Plan mode overrode the selected model or reasoning effort")
                 return
-            if "request_user_input" not in tool_names:
-                self.send_error(400, "Plan mode did not enable native user input")
+            namespace = self.native_tool_namespace(body, request_number, tools, "request_user_input", "find_plan_question")
+            if namespace is None:
                 return
             call_id = "call_offline_plan_question"
             result = next((item for item in body.get("input", [])
@@ -150,7 +152,8 @@ class Fixture(BaseHTTPRequestHandler):
                         {"label": "Detailed", "description": "Include validation steps."},
                     ],
                 }]
-                self.direct_tool_call(body, request_number, "request_user_input", {"questions": questions}, call_id)
+                self.direct_tool_call(body, request_number, "request_user_input",
+                                      {"questions": questions}, call_id, namespace=namespace)
                 return
             if "Detailed" not in json.dumps(result.get("output"), ensure_ascii=False):
                 self.send_error(400, "Plan clarification did not reach the engine")
@@ -334,31 +337,58 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(event)
             self.wfile.flush()
 
+    def native_tool_namespace(self, body, number, tools, name, search_id, query=None):
+        # Codex can defer native function schemas until the model discovers them.
+        result = next((item for item in body.get("input", [])
+                       if item.get("type") == "tool_search_output" and item.get("call_id") == search_id), None)
+        for tool in tools + (result.get("tools", []) if result else []):
+            if tool.get("name") == name:
+                return ""
+            if tool.get("type") == "namespace" and any(
+                entry.get("name") == name for entry in tool.get("tools", [])
+            ):
+                return tool["name"]
+        if result is None and any(tool.get("type") == "tool_search" for tool in tools):
+            self.stream_tool_item(body, number, {
+                "type": "tool_search_call", "call_id": search_id, "execution": "client",
+                "arguments": {"query": query or name},
+            })
+        else:
+            self.send_error(400, f"Native tool unavailable: {name}")
+        return None
+
     def complete_goal(self, body, number, tools, call_id):
         entries = [entry for tool in tools for entry in [tool, *tool.get("tools", [])]]
-        if any(entry.get("name") == "update_goal" for entry in entries):
-            self.direct_tool_call(body, number, "update_goal", {"status": "complete"}, call_id)
-        elif any(entry.get("name") == "exec" and "update_goal" in entry.get("description", "") for entry in entries):
+        if not any(entry.get("name") == "update_goal" for entry in entries) and any(
+            entry.get("name") == "exec" and "update_goal" in entry.get("description", "") for entry in entries
+        ):
             self.direct_tool_call(body, number, "exec", 'text(await tools.update_goal({status:"complete"}))',
                                   call_id, namespace="functions", custom=True)
-        else:
-            self.send_error(400, "No advertised tool can complete a native goal")
+            return
+        search_id = call_id.replace("call_", "find_", 1)
+        namespace = self.native_tool_namespace(body, number, tools, "update_goal", search_id, query="goal")
+        if namespace is not None:
+            self.direct_tool_call(body, number, "update_goal", {"status": "complete"}, call_id, namespace=namespace)
 
     def direct_tool_call(self, body, number, name, args, call_id="call_offline_provider_environment",
                          namespace=None, custom=False):
-        response = {"id": f"resp_direct_tool_{number}", "object": "response", "output": [],
-                    "status": "in_progress", "created_at": 0, "model": body["model"]}
         payload_key = "input" if custom else "arguments"
         tool = {"id": f"fc_direct_{number}", "type": "custom_tool_call" if custom else "function_call",
                 "name": name, "call_id": call_id, payload_key: args if custom else json.dumps(args), "status": "completed"}
         if namespace:
             tool["namespace"] = namespace
-        events = [
-            ("response.created", {"response": response}),
-            ("response.output_item.added", {"item": {**tool, payload_key: "", "status": "in_progress"}, "output_index": 0}),
+        self.stream_tool_item(body, number, tool, {**tool, payload_key: "", "status": "in_progress"})
+
+    def stream_tool_item(self, body, number, tool, initial=None):
+        response = {"id": f"resp_direct_tool_{number}", "object": "response", "output": [],
+                    "status": "in_progress", "created_at": 0, "model": body["model"]}
+        events = [("response.created", {"response": response})]
+        if initial is not None:
+            events.append(("response.output_item.added", {"item": initial, "output_index": 0}))
+        events.extend([
             ("response.output_item.done", {"item": tool, "output_index": 0}),
             ("response.completed", {"response": {**response, "status": "completed", "output": [tool]}}),
-        ]
+        ])
         data = b"".join(f"event: {kind}\ndata: {json.dumps({'type': kind, **event})}\n\n".encode() for kind, event in events)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
