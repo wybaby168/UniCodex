@@ -161,6 +161,7 @@
 "attachment.error.size" = "Les images sont trop volumineuses. Réduisez leur taille ou envoyez-les séparément.";
 "attachment.error.file" = "Impossible de lire « %@ ». Vérifiez son emplacement et vos droits d’accès.";
 "models.choose" = "Choisir le fournisseur et le modèle du prochain tour";
+"models.unavailable" = "Ce modèle ne figure plus au catalogue. Choisissez un autre modèle pour continuer.";
 "models.details" = "Modèle %@, %@";
 "models.reasoning" = "Raisonnement";
 "models.reasoning_detail" = "Raisonnement : %@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "Points de terminaison personnalisés";
 "provider.free_route" = "Utilise une clé OpenRouter et envoie les requêtes uniquement aux modèles gratuits.";
 "provider.refresh_models" = "Actualiser les modèles";
+"provider.catalog_updated" = "Catalogue actualisé";
+"provider.refreshed_live" = "%ld modèles actualisés.";
 "provider.chat_hint" = "Saisissez une URL HTTPS compatible avec Chat Completions.";
 "provider.add" = "Ajouter un profil de fournisseur";
 "provider.add_help" = "Ajouter un profil avec une clé API dédiée";

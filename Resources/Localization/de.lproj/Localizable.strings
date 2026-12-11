@@ -161,6 +161,7 @@
 "attachment.error.size" = "Die Bilder sind zu groß. Verkleinere sie oder sende sie einzeln.";
 "attachment.error.file" = "„%@“ konnte nicht gelesen werden. Prüfe den Speicherort und die Zugriffsrechte.";
 "models.choose" = "Anbieter und Modell für den nächsten Schritt wählen";
+"models.unavailable" = "Dieses Modell ist nicht mehr gelistet. Wähle ein anderes Modell, um fortzufahren.";
 "models.details" = "Modell %@, %@";
 "models.reasoning" = "Reasoning";
 "models.reasoning_detail" = "Reasoning: %@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "Eigene Endpunkte";
 "provider.free_route" = "Verwendet einen OpenRouter-Schlüssel und sendet Anfragen nur an kostenlose Modelle.";
 "provider.refresh_models" = "Modelle aktualisieren";
+"provider.catalog_updated" = "Katalog aktualisiert";
+"provider.refreshed_live" = "%ld Modelle aktualisiert.";
 "provider.chat_hint" = "Gib einen HTTPS-Endpunkt mit Unterstützung für Chat Completions ein.";
 "provider.add" = "Anbieterprofil hinzufügen";
 "provider.add_help" = "Ein Profil mit eigenem API-Schlüssel hinzufügen";

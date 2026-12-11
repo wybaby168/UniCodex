@@ -89,28 +89,6 @@ struct EnginePaths {
         return key
     }
 
-    func availableAPIModelIDs(using key: String) async throws -> Set<String> {
-        guard let url = URL(string: endpoint)?.appendingPathComponent("models") else {
-            throw WorkbenchError("无法识别 OpenAI API 地址。")
-        }
-        struct ModelList: Decodable {
-            struct Model: Decodable { let id: String }
-            let data: [Model]
-        }
-        let settings = URLSessionConfiguration.ephemeral
-        settings.timeoutIntervalForRequest = 6
-        settings.timeoutIntervalForResource = 8
-        let session = URLSession(configuration: settings)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw WorkbenchError("无法读取该 API Key 的模型目录。")
-        }
-        return Set(try JSONDecoder().decode(ModelList.self, from: data).data.map(\.id))
-    }
-
     func configure(_ process: Process, provider: DirectEngineProvider? = nil) throws {
         let providerCredentials: Set<String> = [
             "GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "XAI_API_KEY", "MISTRAL_API_KEY",
@@ -245,6 +223,7 @@ final class CodexConnection {
     private let process: Process
     private let providerSecret: String?
     private let transport: ProviderTransport?
+    private let temporaryCatalog: URL?
     private let input: FileHandle
     private struct PendingRequest {
         let completion: CheckedContinuation<RPCObject, Error>
@@ -258,9 +237,10 @@ final class CodexConnection {
     var attachedThreads = Set<String>()
     var isOpen: Bool { !stopped && process.isRunning }
 
-    init(paths: EnginePaths, provider: DirectEngineProvider? = nil) throws {
+    init(paths: EnginePaths, provider: DirectEngineProvider? = nil, temporaryCatalog: URL? = nil) throws {
         providerSecret = provider?.key
         transport = provider?.transport
+        self.temporaryCatalog = temporaryCatalog
         let stdin = Pipe()
         let stdout = Pipe()
         let appServer = Process()
@@ -382,6 +362,7 @@ final class CodexConnection {
         stopped = true
         transport?.close()
         if process.isRunning { process.terminate() }
+        if let temporaryCatalog { try? FileManager.default.removeItem(at: temporaryCatalog) }
         let handle = input
         writer.async { try? handle.close() }
         let waiting = pending

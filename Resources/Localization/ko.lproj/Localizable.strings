@@ -161,6 +161,7 @@
 "attachment.error.size" = "이미지가 너무 큽니다. 크기를 줄이거나 나누어 보내세요.";
 "attachment.error.file" = "“%@”을(를) 읽을 수 없습니다. 위치와 접근 권한을 확인하세요.";
 "models.choose" = "다음 응답에 사용할 공급자와 모델 선택";
+"models.unavailable" = "현재 모델은 목록에 없습니다. 다른 모델을 선택하여 계속하세요.";
 "models.details" = "모델 %@, %@";
 "models.reasoning" = "추론 강도";
 "models.reasoning_detail" = "추론 강도: %@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "사용자 지정 엔드포인트";
 "provider.free_route" = "OpenRouter 키를 사용하며 무료 모델에만 요청을 보냅니다.";
 "provider.refresh_models" = "모델 새로 고침";
+"provider.catalog_updated" = "카탈로그 업데이트";
+"provider.refreshed_live" = "모델 %ld개를 새로 고쳤습니다.";
 "provider.chat_hint" = "Chat Completions를 지원하는 HTTPS 엔드포인트를 입력하세요.";
 "provider.add" = "공급자 프로필 추가";
 "provider.add_help" = "별도의 API 키 프로필 추가";

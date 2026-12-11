@@ -50,9 +50,12 @@ struct GeminiRequest {
         let reasoning = request["reasoning"] as? RPCObject
         let effort = reasoning?["effort"] as? String ?? model.defaultEffort
         let level = model.efforts.contains(effort) ? effort : model.defaultEffort
-        var generation: RPCObject = [
-            "thinkingConfig": ["thinkingLevel": level, "includeThoughts": reasoning?["summary"] as? String != "none"]
-        ]
+        var generation: RPCObject = [:]
+        if !model.efforts.isEmpty {
+            generation["thinkingConfig"] = [
+                "thinkingLevel": level, "includeThoughts": reasoning?["summary"] as? String != "none",
+            ]
+        }
         if let limit = request["max_output_tokens"] as? Int, limit > 0 { generation["maxOutputTokens"] = limit }
         var payload: RPCObject = ["contents": conversation.contents, "generationConfig": generation]
         if !conversation.instructions.isEmpty {

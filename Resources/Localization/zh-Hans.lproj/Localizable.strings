@@ -161,6 +161,7 @@
 "attachment.error.size" = "图片附件过大，请缩小图片或分批发送。";
 "attachment.error.file" = "无法读取「%@」。请检查它是否仍在原处并可访问。";
 "models.choose" = "选择下一轮使用的供应商和模型";
+"models.unavailable" = "当前模型已不在供应商目录中，请选择其他模型继续。";
 "models.details" = "模型 %@，%@";
 "models.reasoning" = "推理强度";
 "models.reasoning_detail" = "推理强度 %@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "自定义端点";
 "provider.free_route" = "使用 OpenRouter 专属密钥，仅向免费模型发送请求。";
 "provider.refresh_models" = "刷新模型";
+"provider.catalog_updated" = "目录更新于";
+"provider.refreshed_live" = "已刷新 %ld 个模型。";
 "provider.chat_hint" = "填写支持 Chat Completions 的 HTTPS 端点。";
 "provider.add" = "添加供应商配置";
 "provider.add_help" = "添加独立的 API Key 配置";

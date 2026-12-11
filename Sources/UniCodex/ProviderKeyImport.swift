@@ -34,7 +34,8 @@ enum ProviderKeyImport {
             }
             if item.provider == .openRouter {
                 do {
-                    profile.discoveredModels = try await ProviderCatalog.models(for: profile, key: item.key)
+                    let models = try await ProviderCatalog.models(for: profile, key: item.key)
+                    profile.updateCatalog(models, at: .now)
                 } catch {
                     diagnose("OpenRouter 的免费模型目录暂时无法读取。")
                     failed = true
@@ -54,7 +55,8 @@ enum ProviderKeyImport {
             if !available.contains(where: { $0.id == profile.defaultModel }) { profile.defaultModel = fallback.id }
             do {
                 let firstGeminiImport = profile.kind == .gemini && !configuration.configured(profile)
-                try configuration.save(profile, key: item.key, activateOnLaunch: firstGeminiImport)
+                try configuration.save(
+                    profile, key: item.key, activateOnLaunch: firstGeminiImport, verifiedCatalog: true)
                 guard try keys.read(id) == item.key else {
                     throw WorkbenchError("钥匙串回读不一致。")
                 }

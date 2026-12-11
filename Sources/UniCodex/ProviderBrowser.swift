@@ -151,7 +151,7 @@ struct ChatModelPicker: View {
         let current = workbench.profile(for: session)
         Menu {
             Button {
-                search = ModelSearchPresentation(workbench: workbench)
+                search = ModelSearchPresentation()
             } label: {
                 Label(strings.text("models.search_command"), systemImage: "magnifyingglass")
             }
@@ -196,8 +196,8 @@ struct ChatModelPicker: View {
         .accessibilityLabel(strings.text("models.details", session.modelID, current.name))
         .help(strings.text("models.choose"))
         .accessibilityIdentifier("chat-model-picker")
-        .popover(item: $search, arrowEdge: .bottom) { presentation in
-            ModelSearchPanel(index: presentation.index, current: session.route) { route in
+        .popover(item: $search, arrowEdge: .bottom) { _ in
+            ModelSearchPanel(workbench: workbench, current: session.route) { route in
                 if !session.isArchived, !session.isManaging {
                     workbench.selectRoute(route, in: session)
                 }

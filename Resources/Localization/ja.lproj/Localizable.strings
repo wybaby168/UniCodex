@@ -161,6 +161,7 @@
 "attachment.error.size" = "画像が大きすぎます。サイズを小さくするか、分けて送信してください。";
 "attachment.error.file" = "「%@」を読み込めません。保存場所とアクセス権を確認してください。";
 "models.choose" = "次のターンで使うプロバイダとモデルを選択";
+"models.unavailable" = "このモデルは一覧にありません。別のモデルを選んで続けてください。";
 "models.details" = "モデル %@、%@";
 "models.reasoning" = "推論強度";
 "models.reasoning_detail" = "推論強度：%@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "カスタムエンドポイント";
 "provider.free_route" = "OpenRouter のキーを使用し、無料モデルのみにリクエストを送信します。";
 "provider.refresh_models" = "モデルを更新";
+"provider.catalog_updated" = "カタログ更新日時";
+"provider.refreshed_live" = "%ld 個のモデルを更新しました。";
 "provider.chat_hint" = "Chat Completions に対応する HTTPS エンドポイントを入力してください。";
 "provider.add" = "プロバイダ設定を追加";
 "provider.add_help" = "専用の API キー設定を追加";

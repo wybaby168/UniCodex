@@ -33,7 +33,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .openAI, .compatible: []
         case .deepSeek:
             [
-                .init(id: "deepseek-flash", name: "DeepSeek Flash", context: 1_048_576, image: true),
+                .init(id: "deepseek-flash", name: "DeepSeek V4.1 Flash", context: 1_048_576, image: true),
                 .init(id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", context: 1_048_576),
             ]
         case .kimiCode:
@@ -132,6 +132,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
     var customModels: [String] = []
     var customWireAPI: ProviderWireAPI?
     var discoveredModels: [ProviderModel]?
+    var catalogUpdatedAt: Date?
     var defaultModel: String
     var keyVersion: UUID?
     var verifiedModelIDs: [String]?
@@ -159,12 +160,30 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
         }
     }
 
+    struct CatalogSource: Hashable {
+        let profileID: String
+        let kind: ProviderKind
+        let endpoint: String
+        let keyVersion: UUID?
+    }
+
+    var catalogSource: CatalogSource {
+        CatalogSource(profileID: id, kind: kind, endpoint: endpoint, keyVersion: keyVersion)
+    }
+
+    mutating func updateCatalog(_ models: [ProviderModel]?, at date: Date? = nil) {
+        discoveredModels = models
+        catalogUpdatedAt = date
+        verifiedModelIDs = nil
+    }
+
     var definitions: [ProviderModel] {
-        if kind == .gemini, let verifiedModelIDs {
-            return kind.builtInModels.filter { verifiedModelIDs.contains($0.id) }
-        }
+        // Older Gemini profiles saved only a list of verified IDs.
+        let fallback =
+            verifiedModelIDs.map { ids in kind.builtInModels.filter { ids.contains($0.id) } }
+            ?? kind.builtInModels
         // OpenRouter's automatic free route stays available even when individual free models rotate.
-        let available = discoveredModels ?? kind.builtInModels
+        let available = discoveredModels ?? fallback
         var result = kind == .openRouter ? kind.builtInModels + available : available
         if kind.allowsCustomModels {
             result += customModels.map { .init(id: $0, name: $0, context: 32_768, efforts: []) }
@@ -183,24 +202,26 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
 
     var catalog: [ModelChoice] { definitions.map(\.choice) }
 
+    func validatedEndpoint() throws -> String {
+        guard kind == .compatible else { return endpoint }
+        let endpoint = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parts = URLComponents(string: endpoint), parts.scheme?.lowercased() == "https",
+            let host = parts.host, !host.isEmpty, parts.url != nil, parts.user == nil,
+            parts.password == nil, parts.query == nil, parts.fragment == nil
+        else { throw WorkbenchError(UIStrings.current.text("error.profile_endpoint")) }
+        if let hostedService, !hostedService.accepts(parts) {
+            throw WorkbenchError(UIStrings.current.text("provider.hosted_domain", hostedService.title))
+        }
+        return endpoint
+    }
+
     func validated() throws -> Self {
         var value = self
         value.name = ThreadSummary.cleanedName(name)
         guard !value.name.isEmpty, value.name.count <= 50 else {
             throw WorkbenchError(UIStrings.current.text("error.profile_name"))
         }
-        if kind == .compatible {
-            value.customURL = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parts = URLComponents(string: value.customURL), parts.scheme?.lowercased() == "https",
-                let host = parts.host, !host.isEmpty, parts.url != nil, parts.user == nil,
-                parts.password == nil, parts.query == nil, parts.fragment == nil
-            else {
-                throw WorkbenchError(UIStrings.current.text("error.profile_endpoint"))
-            }
-            if let hostedService, !hostedService.accepts(parts) {
-                throw WorkbenchError(UIStrings.current.text("provider.hosted_domain", hostedService.title))
-            }
-        }
+        if kind == .compatible { value.customURL = try validatedEndpoint() }
         if kind.allowsCustomModels {
             var seen = Set<String>()
             value.customModels = customModels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -211,10 +232,12 @@ struct ProviderProfile: Codable, Identifiable, Equatable {
             }
         }
         if kind != .openAI {
-            guard let first = value.definitions.first else {
+            let models = value.definitions
+            if let first = models.first {
+                if !models.contains(where: { $0.id == value.defaultModel }) { value.defaultModel = first.id }
+            } else if value.discoveredModels == nil {
                 throw WorkbenchError(UIStrings.current.text("error.profile_models_required"))
             }
-            if !value.definitions.contains(where: { $0.id == value.defaultModel }) { value.defaultModel = first.id }
         }
         return value
     }
@@ -346,10 +369,23 @@ final class ProviderConfiguration {
 
     func rootThreadID(_ id: String) -> String { backingRoots[id] ?? id }
 
-    func save(_ update: ProviderProfile, key: String?, activateOnLaunch: Bool = false) throws {
+    func save(
+        _ update: ProviderProfile, key: String?, activateOnLaunch: Bool = false, verifiedCatalog: Bool = false
+    ) throws {
         guard decoded else { throw WorkbenchError("无法读取已有供应商配置。") }
-        var profile = try update.validated()
+        var profile = update
         let exists = self.profile(profile.id)
+        if let exists, !verifiedCatalog {
+            if key == nil, exists.endpoint == profile.endpoint {
+                // The editor may have opened before an automatic refresh completed.
+                profile.discoveredModels = exists.discoveredModels
+                profile.catalogUpdatedAt = exists.catalogUpdatedAt
+                profile.verifiedModelIDs = exists.verifiedModelIDs
+            } else if exists.keyVersion != nil || exists.endpoint != profile.endpoint {
+                profile.updateCatalog(nil)
+            }
+        }
+        profile = try profile.validated()
         if activateOnLaunch {
             guard profile.kind == .gemini, profile.id == ProviderKind.gemini.builtInProfileID,
                 exists?.keyVersion == nil, key != nil
@@ -388,6 +424,7 @@ final class ProviderConfiguration {
         guard decoded, let index = profiles.firstIndex(where: { $0.id == id && !$0.isOriginal }) else { return }
         try keys.remove(id)
         profiles[index].keyVersion = nil
+        profiles[index].updateCatalog(nil)
         if defaultProfileID == id { defaultProfileID = ProviderProfile.originalID }
         persist()
     }
@@ -400,10 +437,23 @@ final class ProviderConfiguration {
 
     func secret(for profile: ProviderProfile, using paths: EnginePaths) throws -> String {
         if profile.isOriginal { return try paths.credential() }
-        guard let current = self.profile(profile.id), current == profile, configured(profile) else {
+        guard let current = self.profile(profile.id), current.catalogSource == profile.catalogSource,
+            configured(current)
+        else {
             throw WorkbenchError(UIStrings.current.text("error.key_required", profile.name))
         }
         return try keys.read(profile.id)
+    }
+
+    @discardableResult
+    func cacheCatalog(_ models: [ProviderModel], for source: ProviderProfile.CatalogSource, at date: Date) -> Bool {
+        guard decoded, let index = profiles.firstIndex(where: { $0.catalogSource == source }),
+            configured(profiles[index])
+        else { return false }
+        let previous = profiles[index]
+        profiles[index].updateCatalog(models, at: date)
+        persist()
+        return previous.discoveredModels == nil || previous.definitions != profiles[index].definitions
     }
 
     func record(_ routes: ConversationRoutes, for root: String) throws {

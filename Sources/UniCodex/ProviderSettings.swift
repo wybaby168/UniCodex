@@ -82,8 +82,7 @@ struct ProviderSettings: View {
                                 get: { editing.region },
                                 set: {
                                     editing.region = $0
-                                    editing.discoveredModels = nil
-                                    editing.verifiedModelIDs = nil
+                                    editing.updateCatalog(nil)
                                     catalogChecked = false
                                 })
                         ) {
@@ -148,12 +147,16 @@ struct ProviderSettings: View {
                 }
 
                 Section(strings.text("provider.models")) {
-                    let available = workbench.models(for: editing)
-                    if editing.kind.supportsDiscovery {
-                        Button(strings.text("provider.refresh_models"), systemImage: "arrow.clockwise") {
-                            Task { await refreshModels() }
+                    let live = previewProfile
+                    let available = workbench.models(for: live)
+                    Button(strings.text("provider.refresh_models"), systemImage: "arrow.clockwise") {
+                        Task { await refreshModels() }
+                    }
+                    .disabled(key.isEmpty && !configured)
+                    if let date = live.catalogUpdatedAt {
+                        LabeledContent(strings.text("provider.catalog_updated")) {
+                            Text(date, format: .dateTime.month().day().hour().minute())
                         }
-                        .disabled(key.isEmpty && !configured)
                     }
                     if !editing.isOriginal && !available.isEmpty {
                         Picker(strings.text("provider.default_model"), selection: modelSelection(available: available))
@@ -193,7 +196,9 @@ struct ProviderSettings: View {
             }
             .formStyle(.grouped)
         }
+        .task { await workbench.refreshModelCatalogs() }
         .onChange(of: key) { catalogChecked = false }
+        .onChange(of: editing.endpoint) { catalogChecked = false }
         .onChange(of: editing.id) {
             catalogChecked = false
             modelIDsText = editing.customModels.joined(separator: ", ")
@@ -317,13 +322,25 @@ struct ProviderSettings: View {
         result = nil
     }
 
+    private var previewProfile: ProviderProfile {
+        guard key.isEmpty, let stored = workbench.providers.profile(editing.id), stored.endpoint == editing.endpoint
+        else { return editing }
+        var preview = editing
+        preview.discoveredModels = stored.discoveredModels
+        preview.catalogUpdatedAt = stored.catalogUpdatedAt
+        preview.verifiedModelIDs = stored.verifiedModelIDs
+        return preview
+    }
+
     private func refreshModels() async {
         guard !saving else { return }
         saving = true
         defer { saving = false }
         do {
             try await discoverModels()
-            result = strings.text("provider.refreshed", workbench.models(for: editing).count)
+            result = strings.text(
+                key.isEmpty ? "provider.refreshed_live" : "provider.refreshed",
+                workbench.models(for: previewProfile).count)
             failed = false
         } catch {
             result = error.localizedDescription
@@ -333,8 +350,7 @@ struct ProviderSettings: View {
 
     private func discoverModels() async throws {
         let models = try await workbench.refreshCatalog(for: editing, key: key)
-        editing.discoveredModels = models
-        if editing.kind == .gemini { editing.verifiedModelIDs = models.map(\.id) }
+        editing.updateCatalog(models, at: .now)
         catalogChecked = true
         if !editing.definitions.contains(where: { $0.id == editing.defaultModel }) {
             editing.defaultModel = editing.definitions.first?.id ?? ""
@@ -346,19 +362,21 @@ struct ProviderSettings: View {
         saving = true
         defer { saving = false }
         do {
-            if editing.kind.supportsDiscovery && !key.isEmpty && !catalogChecked
+            if editing.kind.requiresCatalogDuringSetup && !key.isEmpty && !catalogChecked
                 && editing.customModels.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
             {
                 try await discoverModels()
             }
-            let available = workbench.models(for: editing)
+            let available = workbench.models(for: previewProfile)
             if editing.defaultModel.isEmpty, let first = available.first { editing.defaultModel = first.id }
-            try workbench.providers.save(editing, key: key.isEmpty ? nil : key)
+            try workbench.providers.save(
+                editing, key: key.isEmpty ? nil : key, verifiedCatalog: !key.isEmpty && catalogChecked)
             editing = workbench.providers.profile(editing.id) ?? editing
             key = ""
             workbench.providerConfigurationChanged()
             failed = false
             result = strings.text("provider.saved")
+            Task { await workbench.refreshModelCatalogs() }
         } catch {
             failed = true
             result = error.localizedDescription

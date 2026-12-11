@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
+from urllib.parse import parse_qs, urlsplit
 import getpass
 import json
 import os
@@ -550,11 +551,49 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path != "/v1/models" or self.headers.get("Authorization") != "Bearer sk-offline-synthetic-fixture":
+        request = urlsplit(self.path)
+        query = parse_qs(request.query)
+        if request.path == "/catalog/deepseek/models" and self.headers.get("Authorization") == "Bearer fixture-catalog-deepseek":
+            with self.server.lock:
+                self.server.model_catalog_requests.append("deepseek")
+                version = self.server.model_catalog_requests.count("deepseek")
+            if version > 2:
+                self.send_error(503)
+                return
+            time.sleep(0.12)
+            model = {
+                "id": f"deepseek-catalog-{version}",
+                "name": f"DeepSeek catalog {version}",
+                "context_window": 131072,
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+                "effort": {"supported_levels": ["low", "max"], "default_level": "max"},
+            }
+            self.send_json({"data": [model, {"id": "deepseek-embedding"}]})
+        elif request.path == "/catalog/google/models" and self.headers.get("x-goog-api-key") == "fixture-catalog-gemini":
+            page = query.get("pageToken", ["1"])[0]
+            with self.server.lock:
+                self.server.model_catalog_requests.append("gemini:" + page)
+            if page == "1":
+                self.send_json({
+                    "models": [{"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]}],
+                    "nextPageToken": "2",
+                })
+            else:
+                self.send_json({"models": [
+                    {"name": "models/gemini-next-catalog-preview", "supportedGenerationMethods": ["generateContent"],
+                     "displayName": "Live Gemini", "inputTokenLimit": 131072},
+                    {"name": "models/gemini-fixture-tts", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-embedding", "supportedGenerationMethods": ["embedContent"]},
+                ]})
+        elif request.path == "/v1/models" and self.headers.get("Authorization") == "Bearer sk-offline-synthetic-fixture":
+            ids = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-realtime", "gpt-6.9-fixture"]
+            self.send_json({"object": "list", "data": [{"id": model} for model in ids]})
+        else:
             self.send_error(404)
-            return
-        ids = ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-realtime"]
-        data = json.dumps({"object": "list", "data": [{"id": model} for model in ids]}).encode()
+
+    def send_json(self, payload):
+        data = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -573,6 +612,7 @@ def local_fixture(directory):
     with FixtureServer(("127.0.0.1", 0), Fixture) as server:
         server.directory = Path(directory)
         server.requests = []
+        server.model_catalog_requests = []
         server.tools = []
         server.approval_steps = {}
         server.switches = []
@@ -651,6 +691,9 @@ def main():
             print(f"Queue steps: {fixture.queue_steps}", flush=True)
             print(result.stderr.split("Backtrace")[0][:2200], flush=True)
             raise SystemExit(result.returncode)
+        assert fixture.model_catalog_requests.count("deepseek") == 3, fixture.model_catalog_requests
+        assert fixture.model_catalog_requests.count("gemini:1") == 1, fixture.model_catalog_requests
+        assert fixture.model_catalog_requests.count("gemini:2") == 1, fixture.model_catalog_requests
         assert fixture.requests[:2] == [
             ("/v1/responses", "gpt-6.1-sol", "high"),
             ("/v1/responses", "gpt-6.2-sol", "xhigh"),

@@ -97,6 +97,58 @@ enum ProviderChecks {
     }
 
     @MainActor
+    static func refreshCatalogs(paths: EnginePaths, base: String) async throws {
+        var isolated = EnginePaths(
+            codexHome: paths.codexHome.deletingLastPathComponent().appendingPathComponent("catalog-engine"),
+            credentialFile: paths.credentialFile, binary: paths.binary, endpoint: paths.endpoint)
+        isolated.providerTestEndpoints[.deepSeek] = base + "/catalog/deepseek"
+        isolated.providerTestEndpoints[.gemini] = base + "/catalog/google"
+        let suite = "local.unicodex.catalog-refresh." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = FixtureKeys()
+        let desk = Workbench(paths: isolated, defaults: defaults, profileKeys: keys)
+        defer { desk.close() }
+        let deepSeek = desk.providers.profile(ProviderKind.deepSeek.builtInProfileID!)!
+        var gemini = desk.providers.profile(ProviderKind.gemini.builtInProfileID!)!
+        gemini.verifiedModelIDs = ["gemini-3.8-flash"]
+        try desk.providers.save(deepSeek, key: "fixture-catalog-deepseek")
+        try desk.providers.save(gemini, key: "fixture-catalog-gemini")
+        await desk.refreshModelCatalogs()
+        await desk.refreshModelCatalogs()
+        guard let refreshed = desk.providers.profile(deepSeek.id),
+            refreshed.definitions.map(\.id) == ["deepseek-catalog-1"],
+            refreshed.definitions.first?.context == 131_072,
+            refreshed.definitions.first?.efforts == ["low", "max"],
+            refreshed.definitions.first?.image == true,
+            let google = desk.providers.profile(gemini.id),
+            Set(google.definitions.map(\.id)) == ["gemini-3.8-flash", "gemini-next-catalog-preview"]
+        else { throw WorkbenchError("Live catalog omitted new models or provider capabilities.") }
+
+        let draft = desk.selected
+        desk.selectRoute(.init(profileID: deepSeek.id, modelID: "deepseek-catalog-1"), in: draft)
+        draft.draft = "Preserve this draft and its selected model"
+        async let first = desk.refreshCatalog(for: refreshed, key: "")
+        async let second = desk.refreshCatalog(for: refreshed, key: "")
+        let responses = try await (first, second)
+        guard responses.0.map(\.id) == ["deepseek-catalog-2"], responses.0 == responses.1,
+            draft.modelID == "deepseek-catalog-1",
+            desk.model(for: draft) == nil
+        else { throw WorkbenchError("Catalog refresh changed an existing session or was not coalesced.") }
+        do {
+            _ = try await desk.refreshCatalog(for: refreshed, key: "")
+            throw WorkbenchError("Expected HTTP 503 from the model catalog.")
+        } catch let error as WorkbenchError where error.localizedDescription.contains("503") {}
+
+        try desk.providers.save(refreshed, key: nil)
+        let restored = ProviderConfiguration(defaults: defaults, keys: keys)
+        guard let catalog = restored.profile(deepSeek.id), catalog.catalogUpdatedAt != nil,
+            catalog.definitions.map(\.id) == ["deepseek-catalog-2"]
+        else { throw WorkbenchError("A failed refresh or an older preferences draft erased the last valid catalog.") }
+        print("PASS: provider URL refresh, pagination, capability updates, coalescing and offline persistence")
+    }
+
+    @MainActor
     static func offline(desk: Workbench, folder: URL) async throws {
         let session = desk.newConversation(in: folder)
         for kind in [ProviderKind.openRouter, .groq, .anthropic] {

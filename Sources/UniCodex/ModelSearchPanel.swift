@@ -27,28 +27,26 @@ struct ModelSearchCommands: Commands {
 
 struct ModelSearchPresentation: Identifiable {
     let id = UUID()
-    let index: ModelSearchIndex
-
-    @MainActor init(workbench: Workbench) {
-        let profiles = workbench.providers.profiles.filter(workbench.providers.configured)
-        index = ModelSearchIndex(profiles: profiles.map { ($0, workbench.models(for: $0)) })
-    }
 }
 
 struct ModelSearchPanel: View {
-    let index: ModelSearchIndex
+    let workbench: Workbench
     let current: ModelRoute
     let choose: (ModelRoute) -> Void
     let cancel: () -> Void
     @Environment(\.uiStrings) private var strings
+    @State private var index: ModelSearchIndex
+    @State private var query = ""
     @State private var results: [ModelSearchIndex.Item]
     @State private var highlighted: ModelRoute?
 
-    init(
-        index: ModelSearchIndex, current: ModelRoute, choose: @escaping (ModelRoute) -> Void,
+    @MainActor init(
+        workbench: Workbench, current: ModelRoute, choose: @escaping (ModelRoute) -> Void,
         cancel: @escaping () -> Void
     ) {
-        self.index = index
+        self.workbench = workbench
+        let index = Self.makeIndex(workbench)
+        _index = State(initialValue: index)
         self.current = current
         self.choose = choose
         self.cancel = cancel
@@ -108,10 +106,26 @@ struct ModelSearchPanel: View {
         }
         .frame(width: 380, height: 340)
         .onExitCommand(perform: cancel)
+        .task { await workbench.refreshModelCatalogs() }
+        .onChange(of: workbench.modelCatalogRevision) {
+            index = Self.makeIndex(workbench)
+            results = index.matches(query)
+            if !results.contains(where: { $0.id == highlighted }) { chooseHighlight(for: query) }
+        }
+    }
+
+    @MainActor private static func makeIndex(_ workbench: Workbench) -> ModelSearchIndex {
+        let profiles = workbench.providers.profiles.filter(workbench.providers.configured)
+        return ModelSearchIndex(profiles: profiles.map { ($0, workbench.models(for: $0)) })
     }
 
     private func filter(_ query: String) {
+        self.query = query
         results = index.matches(query)
+        chooseHighlight(for: query)
+    }
+
+    private func chooseHighlight(for query: String) {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, results.contains(where: { $0.id == current })
         {
             highlighted = current

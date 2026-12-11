@@ -161,6 +161,7 @@
 "attachment.error.size" = "The images are too large. Resize them or send them in separate messages.";
 "attachment.error.file" = "Could not read “%@”. Check that it is still available and accessible.";
 "models.choose" = "Choose the provider and model for the next turn";
+"models.unavailable" = "This model is no longer listed. Choose another model to continue.";
 "models.details" = "Model %@, %@";
 "models.reasoning" = "Reasoning";
 "models.reasoning_detail" = "Reasoning: %@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "Custom endpoints";
 "provider.free_route" = "Uses an OpenRouter key. Requests are restricted to free models.";
 "provider.refresh_models" = "Refresh models";
+"provider.catalog_updated" = "Catalog updated";
+"provider.refreshed_live" = "%ld models refreshed.";
 "provider.chat_hint" = "Enter an HTTPS endpoint that supports Chat Completions.";
 "provider.add" = "Add Provider Profile";
 "provider.add_help" = "Add a dedicated API key profile";

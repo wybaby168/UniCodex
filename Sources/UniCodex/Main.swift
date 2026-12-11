@@ -120,6 +120,7 @@ final class WorkbenchDelegate: NSObject, NSApplicationDelegate {
                         delegate.startAgentServer(workbench: workbench)
                     }
                     .task { await engineUpdate.monitor() }
+                    .task { await workbench.monitorModelCatalogs() }
                     .task { await appUpdate.check() }
             }
             .defaultSize(width: 1140, height: 760)
@@ -289,7 +290,7 @@ struct WorkbenchWindow: View {
             workbench.selected.isArchived || workbench.selected.isManaging
                 ? nil
                 : {
-                    modelSearch = ModelSearchPresentation(workbench: workbench)
+                    modelSearch = ModelSearchPresentation()
                 }
         )
         .onChange(of: workbench.selected.id) { modelSearch = nil }
@@ -545,6 +546,9 @@ private struct SessionPane: View {
             if !workbench.providers.configured(workbench.profile(for: session)) {
                 ProviderPreferencesButton(title: strings.text("provider.configure"), symbol: "key")
                     .buttonStyle(.link).font(.caption)
+            } else if workbench.connection == .ready, !session.isActive, workbench.model(for: session) == nil {
+                Label(strings.text("models.unavailable"), systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.secondary)
             } else if session.runningRoute.map({ $0 != session.route }) == true
                 || workbench.routeWillContinueHistory(in: session)
             {

@@ -161,6 +161,7 @@
 "attachment.error.size" = "Изображения слишком большие. Уменьшите их или отправьте отдельными сообщениями.";
 "attachment.error.file" = "Не удалось прочитать «%@». Проверьте расположение и права доступа.";
 "models.choose" = "Выберите провайдера и модель для следующего хода";
+"models.unavailable" = "Этой модели больше нет в списке. Выберите другую модель, чтобы продолжить.";
 "models.details" = "Модель %@, %@";
 "models.reasoning" = "Рассуждение";
 "models.reasoning_detail" = "Рассуждение: %@";
@@ -189,6 +190,8 @@
 "provider.group_custom" = "Свои API-адреса";
 "provider.free_route" = "Использует ключ OpenRouter. Запросы отправляются только бесплатным моделям.";
 "provider.refresh_models" = "Обновить модели";
+"provider.catalog_updated" = "Каталог обновлён";
+"provider.refreshed_live" = "Обновлено моделей: %ld.";
 "provider.chat_hint" = "Введите HTTPS-адрес с поддержкой Chat Completions.";
 "provider.add" = "Добавить профиль провайдера";
 "provider.add_help" = "Добавить профиль с отдельным ключом API";

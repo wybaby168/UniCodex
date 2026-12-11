@@ -16,7 +16,11 @@
 
 UniCodex 提供 24 种直连 API 预设、4 种云部署预设和 OpenRouter 免费网关。接入其他服务时，可添加支持 Responses 或 Chat Completions 的 HTTPS 端点。实际可用模型以供应商、账号和部署配置为准。
 
-打开「偏好设置 → 供应商」，点 **＋** 搜索和添加供应商，再保存对应的 API Key。支持发现模型的供应商可以刷新目录。新配置的密钥保存在本机 macOS 钥匙串。
+打开「偏好设置 → 供应商」，点 **＋** 搜索和添加供应商，再保存对应的 API Key。新配置的密钥保存在本机 macOS 钥匙串。
+
+UniCodex 启动时会检查已配置供应商的模型接口，运行期间约每 5 分钟自动刷新。也可在「偏好设置 → 供应商」选中供应商，点「刷新模型」立即同步，并查看上次更新时间。模型菜单、搜索和本地 MCP 使用同一份目录。
+
+如果接口请求失败，UniCodex 会继续使用本机上一次成功同步的目录。供应商首次同步成功前，可使用内置预设和手动填写的模型 ID。
 
 <p align="center">
   <img src="docs/screenshots/provider-profiles-v1.13.7.webp" alt="UniCodex 供应商偏好设置中的多家直连 API 配置和 OpenRouter 免费网关" width="760">
@@ -35,7 +39,7 @@ UniCodex 提供 24 种直连 API 预设、4 种云部署预设和 OpenRouter 免
 | 直连 API | OpenAI、Anthropic、Google Gemini、xAI、DeepSeek、Kimi Code、Moonshot AI、阿里云千问、智谱、MiniMax、火山方舟／豆包、Mistral、Cohere、Perplexity、Groq、Together AI、Fireworks AI、Cerebras、NVIDIA、硅基流动、Hugging Face、百度千帆、腾讯混元、阶跃星辰 |
 | OpenRouter 免费网关 | 填写 OpenRouter 密钥后可用 `openrouter/free`，也可选择目录中支持工具调用的免费模型。可用性和限流由服务方决定。 |
 | 云部署 | Azure OpenAI 使用资源地址和部署名，Amazon Bedrock 使用区域端点和 Bedrock API 密钥，Vertex AI 使用项目端点和 OAuth 访问令牌，Cloudflare Workers AI 使用账户端点和 API 令牌。 |
-| 自定义端点 | 填写 HTTPS 地址和模型 ID，按端点选择 Responses 或 Chat Completions。编码会话需要模型支持函数调用。 |
+| 自定义端点 | 填写 HTTPS 地址，按端点选择 Responses 或 Chat Completions。可以从供应商目录选模型，也可以手动填写模型 ID。编码会话需要模型支持函数调用。 |
 
 ## 操作演示
 
@@ -61,7 +65,7 @@ UniCodex 提供 24 种直连 API 预设、4 种云部署预设和 OpenRouter 免
 
 通用 ZIP 支持运行 macOS 14 或以上版本的 Apple 芯片和 Intel Mac。解压后将 **UniCodex.app** 移到「应用程序」。[下载 UniCodex](https://github.com/wybaby168/UniCodex/releases/latest)
 
-v1.13.7 安装包使用维护者证书签名，尚未通过 Apple 公证，首次启动可能被 Gatekeeper 拦截。发布页提供 **SHA256SUMS** 供校验下载，也可从源码在本机构建。
+v1.13.8 安装包使用维护者证书签名，尚未通过 Apple 公证，首次启动可能被 Gatekeeper 拦截。发布页提供 **SHA256SUMS** 供校验下载，也可从源码在本机构建。
 
 ### 从源码构建
 

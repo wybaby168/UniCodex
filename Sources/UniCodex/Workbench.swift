@@ -78,14 +78,16 @@ final class Workbench {
     private(set) var loadingArchives = false
     private(set) var moreArchives = false
     private(set) var archiveError: String?
-    private(set) var models: [ModelChoice] = []
     private(set) var openAICatalog: [ModelChoice] = []
+    private(set) var modelCatalogRevision = 0
     let providers: ProviderConfiguration
     private(set) var permissionModes = SessionPermissionMode.allCases
     private(set) var collaborationModes: [CollaborationMode] = []
 
     private let paths: EnginePaths
     private let defaults: UserDefaults
+    @ObservationIgnored private var catalogRequests: [ProviderProfile.CatalogSource: Task<[ProviderModel], Error>] = [:]
+    @ObservationIgnored private var catalogAttempts: [ProviderProfile.CatalogSource: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var rpc: CodexConnection?
     @ObservationIgnored private let enginePool: ProviderEnginePool
     @ObservationIgnored private var threadOwners: [String: CodexConnection] = [:]
@@ -153,20 +155,99 @@ final class Workbench {
     }
     func refreshCatalog(for profile: ProviderProfile, key: String) async throws -> [ProviderModel] {
         let entered = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !entered.isEmpty { return try await ProviderCatalog.models(for: profile, key: entered) }
+        if !entered.isEmpty {
+            let endpoint = try profile.validatedEndpoint()
+            return try await ProviderCatalog.models(
+                for: profile, key: entered, endpoint: catalogEndpoint(for: profile) ?? endpoint)
+        }
         guard let saved = providers.profile(profile.id), providers.configured(saved) else {
             throw WorkbenchError(UIStrings.current.text("error.key_required", profile.name))
         }
         guard saved.endpoint == profile.endpoint else {
             throw WorkbenchError(UIStrings.current.text("error.profile_endpoint_key"))
         }
-        return try await ProviderCatalog.models(for: profile, key: providers.secret(for: saved, using: paths))
+        return try await refreshSavedCatalog(saved, force: true)
     }
 
-    func models(for profile: ProviderProfile) -> [ModelChoice] {
-        if profile.isOriginal { return models }
-        return profile.kind == .openAI ? (openAICatalog.isEmpty ? models : openAICatalog) : profile.catalog
+    func monitorModelCatalogs() async {
+        while !Task.isCancelled {
+            await refreshModelCatalogs()
+            do { try await Task.sleep(for: .seconds(300)) } catch { return }
+        }
     }
+
+    func refreshModelCatalogs() async {
+        let configured = providers.profiles.filter(providers.configured)
+        for start in stride(from: 0, to: configured.count, by: 4) {
+            guard !Task.isCancelled else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for profile in configured[start..<min(start + 4, configured.count)] {
+                    group.addTask { @MainActor in
+                        _ = try? await self.refreshSavedCatalog(profile, force: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func catalogEndpoint(for profile: ProviderProfile) -> String? {
+        profile.isOriginal ? paths.endpoint : paths.providerTestEndpoints[profile.kind]
+    }
+
+    private func refreshSavedCatalog(_ profile: ProviderProfile, force: Bool) async throws -> [ProviderModel] {
+        let source = profile.catalogSource
+        if let existing = catalogRequests[source] { return try await existing.value }
+        guard let saved = providers.profile(profile.id), saved.catalogSource == source, providers.configured(saved)
+        else { throw WorkbenchError(UIStrings.current.text("error.key_required", profile.name)) }
+        let now = ContinuousClock.now
+        if !force {
+            if let last = catalogAttempts[source], last.duration(to: now) < .seconds(60) {
+                return saved.discoveredModels ?? saved.definitions
+            }
+            if let refreshed = saved.catalogUpdatedAt, (0..<300).contains(Date.now.timeIntervalSince(refreshed)) {
+                return saved.discoveredModels ?? saved.definitions
+            }
+        }
+        catalogAttempts = catalogAttempts.filter { $0.key.profileID != profile.id }
+        catalogAttempts[source] = now
+        let task = Task { @MainActor in
+            let key = try providers.secret(for: saved, using: paths)
+            let models = try await ProviderCatalog.models(for: saved, key: key, endpoint: catalogEndpoint(for: saved))
+            try Task.checkCancellation()
+            guard providers.profile(saved.id)?.catalogSource == source,
+                providers.profile(saved.id).map(providers.configured) == true
+            else { throw CancellationError() }
+            if providers.cacheCatalog(models, for: source, at: .now) {
+                refreshDraftModels()
+                providerConfigurationChanged()
+            }
+            return models
+        }
+        catalogRequests[source] = task
+        defer { catalogRequests[source] = nil }
+        return try await task.value
+    }
+
+    var models: [ModelChoice] { models(for: providers.profile(ProviderProfile.originalID) ?? .original) }
+
+    func models(for profile: ProviderProfile) -> [ModelChoice] {
+        guard profile.kind == .openAI else { return profile.catalog }
+        guard let live = profile.discoveredModels else { return openAICatalog }
+        let advertised = Set(live.map(\.id))
+        let supported = openAICatalog.filter { advertised.contains($0.id) }
+        let known = Set(supported.map(\.id))
+        return supported
+            + live.filter {
+                !known.contains($0.id) && ProviderCatalog.isOpenAITextModel($0.id)
+            }.map(\.choice)
+    }
+
+    private func refreshDraftModels() {
+        for session in sessions where session.isEmptyDraft && model(for: session) == nil {
+            session.modelID = preferredRoute(for: profile(for: session)).modelID
+        }
+    }
+
     func model(for session: WorkbenchSession) -> ModelChoice? {
         models(for: profile(for: session)).first { $0.id == session.modelID }
     }
@@ -266,7 +347,13 @@ final class Workbench {
         selectRoute(preferredRoute(for: profile), in: session)
     }
     func providerConfigurationChanged() {
-        guard !sessions.contains(where: { $0.isLoading || $0.isManaging }) else { return }
+        modelCatalogRevision += 1
+        reapStaleProviderEngines()
+    }
+
+    private func reapStaleProviderEngines() {
+        guard !sessions.contains(where: { $0.isLoading || $0.isManaging || $0.runState == .starting })
+        else { return }
         enginePool.reapChangedProfiles(retaining: sessions.compactMap(\.runningConnection))
         threadOwners = threadOwners.filter { $0.value.isOpen }
     }
@@ -405,7 +492,7 @@ final class Workbench {
                 async let requirements = try? server.request("configRequirements/read", timeout: 5)
                 async let goals = Self.offersGoals(server)
                 async let modes = try? server.request("collaborationMode/list", timeout: 5)
-                await loadModels(server, key: originalKey)
+                await loadModels(server)
                 let configuredRequirements = (await requirements)?["requirements"] as? RPCObject ?? [:]
                 let supportedModes = CollaborationMode.advertised(in: await modes)
                 let hasGoals = await goals
@@ -453,6 +540,7 @@ final class Workbench {
     }
 
     func close() {
+        for task in catalogRequests.values { task.cancel() }
         agentTasks.markInterrupted()
         let server = rpc
         rpc = nil
@@ -1249,8 +1337,8 @@ final class Workbench {
         return thread.id
     }
 
-    private func loadModels(_ server: CodexConnection, key: String?) async {
-        async let apiIDs = visibleOpenAIModels(using: key)
+    private func loadModels(_ server: CodexConnection) async {
+        async let refresh: [ProviderModel]? = try? await refreshSavedCatalog(.original, force: false)
         do {
             var catalog: [ModelChoice] = []
             var seen = Set<String>()
@@ -1264,23 +1352,17 @@ final class Workbench {
                 catalog.append(contentsOf: choices.filter { seen.insert($0.id).inserted })
                 cursor = (page["nextCursor"] as? String).flatMap { seenCursors.insert($0).inserted ? $0 : nil }
             } while cursor != nil
-            let visible = await apiIDs
             guard rpc === server else { return }
             openAICatalog = catalog
-            models = visible.map { ids in catalog.filter { ids.contains($0.id) } } ?? catalog
-            for session in sessions where model(for: session) == nil {
-                session.modelID = preferredRoute(for: profile(for: session)).modelID
-            }
+            modelCatalogRevision += 1
+            _ = await refresh
+            guard rpc === server else { return }
+            refreshDraftModels()
         } catch {
             if rpc === server {
                 connectionError = UIStrings.current.text("error.catalog_failed") + redact(error.localizedDescription)
             }
         }
-    }
-
-    private func visibleOpenAIModels(using key: String?) async -> Set<String>? {
-        guard let key else { return nil }
-        return try? await paths.availableAPIModelIDs(using: key)
     }
 
     private func loadConversations(append: Bool = false, archived: Bool = false) async {
@@ -1429,7 +1511,7 @@ final class Workbench {
         session.clearRequests()
         updateAgentTask(for: session)
         session.runningCollaborationModeID = nil
-        providerConfigurationChanged()
+        reapStaleProviderEngines()
         if !session.queuedMessages.isEmpty {
             session.queuePaused = true
             if advanceQueue { sendQueuedMessage(in: session) }

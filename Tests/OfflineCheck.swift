@@ -42,6 +42,7 @@ struct OfflineCheck {
                 .openRouter: base + "/openrouter", .groq: base + "/groq", .anthropic: base + "/anthropic",
             ]
         )
+        try await ProviderChecks.refreshCatalogs(paths: paths, base: base)
         let suite = "local.codex-api-workbench.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -50,7 +51,8 @@ struct OfflineCheck {
         desk.connect()
         try await waitFor("startup") { desk.connection == .ready }
         try require(
-            Set(desk.models.map(\.id)) == Set(["gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"]),
+            Set(desk.models.map(\.id))
+                == Set(["gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.9-fixture"]),
             "API model filtering changed")
 
         let a = desk.newConversation(in: aFolder)

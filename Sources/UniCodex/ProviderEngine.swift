@@ -25,9 +25,14 @@ final class ProviderEnginePool {
     func open(_ profile: ProviderProfile, modelID: String, authorized: Bool) async throws -> CodexConnection {
         guard !closed else { throw WorkbenchError(UIStrings.current.text("error.engine_closed")) }
         let endpoint = paths.providerTestEndpoints[profile.kind] ?? profile.endpoint
+        var definitions = profile.definitions
+        if !authorized && !definitions.contains(where: { $0.id == modelID }) {
+            // Loading history does not require an advertised or currently usable model.
+            definitions.append(.init(id: modelID, name: modelID, context: 32_768, efforts: []))
+        }
         let identity = Identity(
             profileID: profile.id, endpoint: endpoint, version: profile.keyVersion,
-            models: profile.definitions, usesChat: profile.usesChatCompletions, authorized: authorized)
+            models: definitions, usesChat: profile.usesChatCompletions, authorized: authorized)
         if !authorized {
             let active = Identity(
                 profileID: profile.id, endpoint: endpoint, version: profile.keyVersion,
@@ -39,21 +44,28 @@ final class ProviderEnginePool {
 
         let task = Task { @MainActor in
             let key = authorized ? try self.configuration.secret(for: profile, using: self.paths) : nil
-            let catalog = try self.catalog(for: profile)
-            var provider = DirectEngineProvider(
-                id: profile.engineProviderID, name: profile.kind.title, kind: profile.kind,
-                endpoint: endpoint, modelID: modelID, catalog: catalog, key: key
-            )
-            if profile.kind == .gemini || profile.kind == .anthropic || profile.usesChatCompletions, let key,
-                let upstream = URL(string: endpoint)
-            {
-                let (transport, local) = try await ProviderTransport.start(
-                    kind: profile.kind, key: key, upstream: upstream, models: profile.definitions)
-                provider.endpoint = local.absoluteString
-                provider.key = transport.token
-                provider.transport = transport
+            let catalog = try self.catalog(for: profile, models: definitions)
+            let temporaryCatalog = profile.kind == .openAI ? nil : catalog
+            let runtime: CodexConnection
+            do {
+                var provider = DirectEngineProvider(
+                    id: profile.engineProviderID, name: profile.kind.title, kind: profile.kind,
+                    endpoint: endpoint, modelID: modelID, catalog: catalog, key: key
+                )
+                if profile.kind == .gemini || profile.kind == .anthropic || profile.usesChatCompletions, let key,
+                    let upstream = URL(string: endpoint)
+                {
+                    let (transport, local) = try await ProviderTransport.start(
+                        kind: profile.kind, key: key, upstream: upstream, models: definitions)
+                    provider.endpoint = local.absoluteString
+                    provider.key = transport.token
+                    provider.transport = transport
+                }
+                runtime = try CodexConnection(paths: self.paths, provider: provider, temporaryCatalog: temporaryCatalog)
+            } catch {
+                if let temporaryCatalog { try? FileManager.default.removeItem(at: temporaryCatalog) }
+                throw error
             }
-            let runtime = try CodexConnection(paths: self.paths, provider: provider)
             do {
                 try await Self.initialize(runtime, paths: self.paths)
                 try Task.checkCancellation()
@@ -96,15 +108,17 @@ final class ProviderEnginePool {
         engines.removeAll()
     }
 
-    private func catalog(for profile: ProviderProfile) throws -> URL? {
+    private func catalog(for profile: ProviderProfile, models: [ProviderModel]) throws -> URL? {
         if profile.kind == .openAI { return paths.modelCatalog }
-        let url = paths.state.appendingPathComponent("models-" + profile.id + ".json")
-        let entries = profile.definitions.enumerated().map {
+        // A newly discovered catalog can start a replacement engine while the previous turn is still running.
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "unicodex-models-" + UUID().uuidString + ".json")
+        let entries = models.enumerated().map {
             $0.element.engineMetadata(order: $0.offset, kind: profile.kind)
         }
         if entries.isEmpty { throw WorkbenchError("该供应商缺少模型目录。") }
         let data = try JSONSerialization.data(withJSONObject: ["models": entries], options: [.sortedKeys])
-        if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
+        try data.write(to: url, options: .atomic)
         return url
     }
 

@@ -16,7 +16,11 @@ UniCodex runs Codex coding sessions in the local folders you choose. Bring your 
 
 UniCodex includes 24 direct API presets, four cloud deployment presets, and OpenRouter Free. You can add an HTTPS endpoint that speaks Responses or Chat Completions. The models available to you depend on the provider, account, and deployment.
 
-Open **Preferences → Providers**, then click **+** to find a provider and save its API key. You can refresh the model catalog for providers that support discovery. New keys are stored in the macOS Keychain.
+Open **Preferences → Providers**, then click **+** to find a provider and save its API key. New keys are stored in the macOS Keychain.
+
+UniCodex checks each configured provider’s model endpoint at launch and about every five minutes while running. In **Preferences → Providers**, select a provider and click **Refresh models** to update its catalog immediately and see when it last synced. The model menu, search, and local MCP use the same catalog.
+
+If a request fails, UniCodex uses the last successful catalog stored on your Mac. Before a provider’s first successful sync, its built-in presets and manually entered model IDs are available.
 
 <p align="center">
   <img src="docs/screenshots/provider-profiles-v1.13.7.webp" alt="UniCodex Providers preferences showing direct API profiles and the OpenRouter Free configuration" width="760">
@@ -35,7 +39,7 @@ The screenshots show UniCodex 1.13.7 on macOS with sample profiles.
 | Direct APIs | OpenAI, Anthropic, Google Gemini, xAI, DeepSeek, Kimi Code, Moonshot AI, Alibaba Cloud Qwen, Z.ai, MiniMax, Volcengine/Doubao, Mistral, Cohere, Perplexity, Groq, Together AI, Fireworks AI, Cerebras, NVIDIA, SiliconFlow, Hugging Face, Baidu Qianfan, Tencent Hunyuan and StepFun |
 | OpenRouter Free | Bring an OpenRouter key to use `openrouter/free` or a listed free model with tool support. Availability and rate limits depend on OpenRouter and its upstream providers. |
 | Cloud deployments | Azure OpenAI with a resource URL and deployment name, Amazon Bedrock with a regional endpoint and Bedrock API key, Vertex AI with a project endpoint and OAuth access token, or Cloudflare Workers AI with an account endpoint and API token. |
-| Custom | Add an HTTPS base URL and model IDs, then choose Responses or Chat Completions. A coding session needs a model with function calling. |
+| Custom | Add an HTTPS base URL and choose Responses or Chat Completions. Use the provider’s catalog or enter model IDs manually. A coding session needs a model with function calling. |
 
 ## Demo
 
@@ -60,7 +64,7 @@ Continue the same chat with another provider and turn the previous answer into a
 
 Download the universal ZIP for Apple silicon and Intel Macs running macOS 14 or later. Extract it and move **UniCodex.app** to **Applications**. [Download UniCodex](https://github.com/wybaby168/UniCodex/releases/latest)
 
-The v1.13.7 archive uses the maintainer’s signing certificate and has no Apple notarization ticket, so Gatekeeper may block the first launch. Compare the ZIP with **SHA256SUMS** from the release, or build locally using the instructions below.
+The v1.13.8 archive uses the maintainer’s signing certificate and has no Apple notarization ticket, so Gatekeeper may block the first launch. Compare the ZIP with **SHA256SUMS** from the release, or build locally using the instructions below.
 
 ### Build from source
 

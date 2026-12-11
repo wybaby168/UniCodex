@@ -25,9 +25,9 @@ struct ProviderPreset {
 extension ProviderKind {
     var hasRegions: Bool { self == .kimiCode || preset?.globalEndpoint != nil }
     var allowsCustomModels: Bool { self == .compatible || (preset != nil && self != .openRouter) }
-    var supportsDiscovery: Bool {
+    var requiresCatalogDuringSetup: Bool {
         switch self {
-        case .gemini, .anthropic, .xai, .mistral, .groq, .together, .fireworks, .cerebras, .nvidia,
+        case .compatible, .gemini, .anthropic, .xai, .mistral, .groq, .together, .fireworks, .cerebras, .nvidia,
             .qwen, .moonshot, .siliconFlow, .openRouter, .volcengine, .huggingFace:
             true
         default: false
@@ -116,40 +116,95 @@ enum ProviderCatalog {
 
     static func isFreeRoute(_ id: String) -> Bool { id == "openrouter/free" || id.hasSuffix(":free") }
 
-    static func models(for profile: ProviderProfile, key: String) async throws -> [ProviderModel] {
-        if profile.kind == .gemini {
-            let ids = Set(try await GeminiAPI.availableModelIDs(using: key))
-            return profile.kind.builtInModels.filter { ids.contains($0.id) }
+    static func models(for profile: ProviderProfile, key: String, endpoint: String? = nil) async throws
+        -> [ProviderModel]
+    {
+        let kind = profile.kind
+        guard let base = URLComponents(string: endpoint ?? profile.endpoint), let host = base.host,
+            base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+            base.scheme?.lowercased() == "https" || (endpoint != nil && base.scheme == "http" && host == "127.0.0.1"),
+            let url = base.url
+        else { throw WorkbenchError(UIStrings.current.text("error.profile_endpoint")) }
+
+        var listing = url.appendingPathComponent("models")
+        var query: [URLQueryItem] = []
+        let cursorParameter: String?
+        switch kind {
+        case .gemini:
+            query = [.init(name: "pageSize", value: "1000")]
+            cursorParameter = "pageToken"
+        case .anthropic:
+            query = [.init(name: "limit", value: "100")]
+            cursorParameter = "after_id"
+        case .cohere:
+            // Cohere's Models API is alongside its compatibility route, on the same host.
+            listing = url.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("v1/models")
+            query = [.init(name: "endpoint", value: "chat"), .init(name: "page_size", value: "1000")]
+            cursorParameter = "page_token"
+        default:
+            cursorParameter = nil
         }
-        guard profile.kind.supportsDiscovery, let url = URL(string: profile.endpoint) else {
-            throw WorkbenchError(UIStrings.current.text("error.profile_models_required"))
-        }
-        let client = GeminiAPI.session(timeout: 15)
+
+        let client = GeminiAPI.session(timeout: 10, resourceTimeout: 16)
         defer { client.invalidateAndCancel() }
-        var request = URLRequest(url: url.appendingPathComponent("models"))
-        if profile.kind == .anthropic {
-            request.setValue(key, forHTTPHeaderField: "x-api-key")
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-        } else if !key.isEmpty {
-            request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        }
-        let (bytes, response) = try await client.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 502
-        guard status == 200 else { throw WorkbenchError("\(profile.kind.title) · HTTP \(status)") }
-        let object = try JSONSerialization.jsonObject(with: bytes)
-        // The Together API returns the list directly; most vendors wrap it in data.
-        guard let entries = (object as? RPCObject)?["data"] as? [RPCObject] ?? object as? [RPCObject] else {
-            throw WorkbenchError(UIStrings.current.text("error.profile_models_required"))
-        }
-        let result = parse(entries, kind: profile.kind)
-        guard !result.isEmpty else { throw WorkbenchError(UIStrings.current.text("error.profile_models_required")) }
-        return result
+        var entries: [RPCObject] = []
+        var seen = Set<String>()
+        var cursor: String?
+        repeat {
+            guard var parts = URLComponents(url: listing, resolvingAgainstBaseURL: false) else {
+                throw WorkbenchError(UIStrings.current.text("error.profile_endpoint"))
+            }
+            var parameters = query
+            if let cursor, let cursorParameter { parameters.append(.init(name: cursorParameter, value: cursor)) }
+            if !parameters.isEmpty { parts.queryItems = parameters }
+            guard let requestURL = parts.url else {
+                throw WorkbenchError(UIStrings.current.text("error.profile_endpoint"))
+            }
+            var request = kind == .gemini ? GeminiAPI.request(at: requestURL, key: key) : URLRequest(url: requestURL)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            if kind == .anthropic {
+                request.setValue(key, forHTTPHeaderField: "x-api-key")
+                request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            } else if kind != .gemini && !key.isEmpty {
+                request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+            }
+            let (bytes, response) = try await client.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 502
+            guard status == 200 else { throw WorkbenchError("\(kind.title) · HTTP \(status)") }
+            let object = try JSONSerialization.jsonObject(with: bytes)
+            let envelope = object as? RPCObject
+            guard let page = (envelope?["data"] ?? envelope?["models"]) as? [RPCObject] ?? object as? [RPCObject]
+            else { throw WorkbenchError(UIStrings.current.text("error.profile_models_required")) }
+
+            entries += page
+            switch kind {
+            case .gemini: cursor = envelope?["nextPageToken"] as? String
+            case .cohere: cursor = envelope?["next_page_token"] as? String
+            case .anthropic:
+                if envelope?["has_more"] as? Bool == true {
+                    guard let last = envelope?["last_id"] as? String, !last.isEmpty else {
+                        throw WorkbenchError(UIStrings.current.text("error.profile_models_required"))
+                    }
+                    cursor = last
+                } else {
+                    cursor = nil
+                }
+            default: cursor = nil
+            }
+            if cursor?.isEmpty == true { cursor = nil }
+            if let cursor, !seen.insert(cursor).inserted || seen.count >= 20 {
+                throw WorkbenchError(UIStrings.current.text("error.profile_models_required"))
+            }
+        } while cursor != nil
+        return parse(entries, kind: kind)
     }
 
     static func parse(_ entries: [RPCObject], kind: ProviderKind) -> [ProviderModel] {
         var seen = Set<String>()
+        let defaults = Dictionary(uniqueKeysWithValues: kind.builtInModels.map { ($0.id, $0) })
         let models: [ProviderModel] = entries.compactMap { entry in
-            guard let id = entry["id"] as? String, validID(id), !seen.contains(id) else { return nil }
+            guard let id = modelID(entry, kind: kind), validID(id), !seen.contains(id) else { return nil }
             if kind == .openRouter {
                 guard isFreeRoute(id), let pricing = entry["pricing"] as? RPCObject,
                     zeroPrice(pricing["prompt"]), zeroPrice(pricing["completion"]),
@@ -157,13 +212,19 @@ enum ProviderCatalog {
                     id == "openrouter/free" || (entry["supported_parameters"] as? [String])?.contains("tools") == true
                 else { return nil }
             }
-            if let type = entry["type"] as? String,
-                ["embedding", "rerank", "audio", "image", "moderation"].contains(type)
+            let capabilities = entry["capabilities"] as? RPCObject
+            let architecture = entry["architecture"] as? RPCObject
+            let inputs = (architecture?["input_modalities"] ?? entry["input_modalities"]) as? [String]
+            let outputs = (architecture?["output_modalities"] ?? entry["output_modalities"]) as? [String]
+            if inputs?.contains("text") == false || outputs?.contains("text") == false
+                || capabilities?["completion_chat"] as? Bool == false
+                || capabilities?["function_calling"] as? Bool == false
+                || entry["is_deprecated"] as? Bool == true || entry["lifecycle"] as? String == "retired"
             {
                 return nil
             }
-            let capabilities = entry["capabilities"] as? RPCObject
-            if capabilities?["completion_chat"] as? Bool == false || capabilities?["function_calling"] as? Bool == false
+            if let type = entry["type"] as? String,
+                ["embedding", "rerank", "audio", "image", "moderation", "realtime"].contains(type)
             {
                 return nil
             }
@@ -172,36 +233,73 @@ enum ProviderCatalog {
             {
                 return nil
             }
+            let lower = id.lowercased()
             if [
                 "embed", "rerank", "tts", "whisper", "moderation", "transcri", "guard", "safety", "detector",
-                "stable-diffusion",
-            ]
-            .contains(where: id.lowercased().contains) {
+                "stable-diffusion", "realtime", "-audio", "gpt-image", "dall-e",
+            ].contains(where: lower.contains) {
                 return nil
             }
-            seen.insert(id)
-            let architecture = entry["architecture"] as? RPCObject
-            let inputs = (architecture?["input_modalities"] ?? entry["input_modalities"]) as? [String]
-            let vision = inputs?.contains("image") ?? (capabilities?["vision"] as? Bool)
-            if var model = kind.builtInModels.first(where: { $0.id == id }) {
-                if let vision { model.image = vision }
-                return model
+            if kind == .gemini && ["-image", "-live", "robotics", "-computer-use"].contains(where: lower.contains) {
+                return nil
             }
-            // The Claude Messages catalog supports vision even when its models list omits modalities.
-            let image = vision ?? (kind == .anthropic)
+
+            seen.insert(id)
+            let fallback = defaults[id]
+            let vision =
+                inputs?.contains("image") ?? (capabilities?["vision"] as? Bool)
+                ?? ((capabilities?["image_input"] as? RPCObject)?["supported"] as? Bool)
             let context =
-                entry["context_length"] as? Int ?? entry["max_model_len"] as? Int ?? entry["context_window"] as? Int
-                ?? 32_768
-            let name = entry["display_name"] as? String ?? entry["name"] as? String ?? id
-            let reasoning = kind == .huggingFace ? entry["reasoning"] as? RPCObject : nil
-            let advertised = reasoning?["supported_efforts"] as? [String] ?? []
-            let efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"].filter(advertised.contains)
-            let preferred = reasoning?["default_effort"] as? String ?? "medium"
+                entry["context_length"] as? Int ?? entry["max_model_len"] as? Int
+                ?? entry["context_window"] as? Int ?? entry["max_context_size"] as? Int
+                ?? entry["inputTokenLimit"] as? Int ?? entry["max_input_tokens"] as? Int ?? fallback?.context ?? 32_768
+            let name =
+                entry["display_name"] as? String ?? entry["displayName"] as? String
+                ?? (kind == .cohere ? nil : entry["name"] as? String) ?? fallback?.name ?? id
+            let reasoning = entry["effort"] as? RPCObject ?? entry["reasoning"] as? RPCObject
+            let advertised =
+                (reasoning?["supported_levels"] ?? reasoning?["supported_efforts"]
+                ?? entry["support_efforts"] ?? entry["supported_reasoning_efforts"]) as? [String]
+            let supported = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+            let efforts = advertised.map { values in supported.filter(values.contains) } ?? fallback?.efforts ?? []
+            let preferred =
+                (reasoning?["default_level"] ?? reasoning?["default_effort"]
+                ?? entry["default_effort"]) as? String ?? fallback?.defaultEffort ?? "medium"
             return .init(
-                id: id, name: name, context: min(max(context, 1024), 16_777_216), image: image,
+                id: id, name: name, context: min(max(context, 1024), 16_777_216),
+                image: vision ?? fallback?.image ?? (kind == .anthropic),
                 defaultEffort: efforts.contains(preferred) ? preferred : efforts.first ?? "", efforts: efforts)
         }
-        return models.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return models.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+
+    private static func modelID(_ entry: RPCObject, kind: ProviderKind) -> String? {
+        switch kind {
+        case .gemini:
+            guard let name = entry["name"] as? String, name.hasPrefix("models/gemini-"),
+                (entry["supportedGenerationMethods"] as? [String])?.contains("generateContent") == true
+            else { return nil }
+            return String(name.dropFirst("models/".count))
+        case .cohere:
+            guard (entry["endpoints"] as? [String])?.contains("chat") != false else { return nil }
+            return entry["name"] as? String
+        default:
+            return entry["id"] as? String
+        }
+    }
+
+    /// An API catalog may also contain endpoints that accept neither text nor the Responses protocol.
+    static func isOpenAITextModel(_ id: String) -> Bool {
+        if id.range(
+            of: #"^(gpt-(?:[5-9]|[1-9][0-9]+)(?:[.-]|$)|gpt-4(?:\.1|o)(?:-|$)|o[1-9][0-9]*(?:-|$)|codex-)"#,
+            options: .regularExpression) == nil
+        {
+            return false
+        }
+        return !["-search", "-transcribe", "-diarize", "-instruct", "chat-latest"].contains(where: id.contains)
     }
 
     private static func zeroPrice(_ value: Any?) -> Bool {
